@@ -1,0 +1,10 @@
+{
+  "name": "hermes-scribe",
+  "label": "Hermes Scribe",
+  "description": "Backend API for the Scribe Pinboard and read-only LCM-X Session Notes Desktop side pane.",
+  "version": "0.1.0",
+  "tab": {
+    "hidden": true
+  },
+  "api": "plugin_api.py"
+}

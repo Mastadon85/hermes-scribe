@@ -1,0 +1,58 @@
+manifest_version: 2
+name: hermes-scribe
+version: 0.1.0
+description: "Companion Pinboard with Keep-style check-off archive and strictly read-only LCM-X Session Notes DAG viewer, with A/B/C configurable sync modes and Hermes Desktop side pane."
+kind: standalone
+author: Mastadon85
+license: MIT
+homepage: https://github.com/Mastadon85/hermes-scribe
+requires_hermes: ">=1.0.0"
+tags:
+  - pinboard
+  - notes
+  - lcm-x
+  - desktop
+provides_tools:
+  - scribe_pinboard
+provides_hooks:
+  - pre_llm_call
+  - post_compaction
+  - post_tool_call
+  - transform_tool_result
+  - on_session_start
+  - on_session_reset
+provides_middleware:
+  - llm_request
+config_schema:
+  sync_mode:
+    type: str
+    default: "header_plus_tail_delta"
+    description: "Pinboard prompt sync mode: header_rewrite | header_plus_tail_delta | pull_tool_with_flag."
+  max_tokens:
+    type: int
+    default: 1500
+    description: "Hard estimated token budget for active Pinboard pins per session."
+  max_chars:
+    type: int
+    default: 7500
+    description: "Hard rendered character ceiling (kept safely below Hermes's 10,000-char hook spill limit)."
+  max_auto_pins:
+    type: int
+    default: 10
+    description: "Soft cap on auto-sourced pins per session (user pins are never auto-evicted)."
+  lcm_db_path:
+    type: str
+    default: ""
+    description: "Optional override path to lcm.db (defaults to $HERMES_HOME/lcm.db, opened strictly read-only)."
+  clarify_decision_capture:
+    type: str
+    default: "agent_nudge"
+    description: "Capture submitted clarify decisions to Pinboard: agent_nudge | auto_pin | off."
+  pet_callouts:
+    type: bool
+    default: false
+    description: "Optional Hermes Desktop pet speech-bubble callouts (off by default)."
+  pet_min_interval_s:
+    type: int
+    default: 60
+    description: "Minimum interval in seconds between optional pet callouts."
