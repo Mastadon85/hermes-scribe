@@ -61,8 +61,8 @@ def test_derive_headline_skips_generic_labels_and_strips_prefixes(scribe_pkg) ->
     assert dh("## Active Task\n- Implement #563 scrubber alignment in chat_view.dart") == (
         "Implement #563 scrubber alignment in chat_view.dart"
     )
-    assert dh("## Arc-Level Outcomes\n- Standardized PR workflow for rusty4444/ares") == (
-        "Standardized PR workflow for rusty4444/ares"
+    assert dh("## Arc-Level Outcomes\n- Standardized PR workflow for acme/gateway") == (
+        "Standardized PR workflow for acme/gateway"
     )
     assert dh("## Current State: #562 Jump-to-Latest Fix\n- Status: done") == (
         "#562 Jump-to-Latest Fix"

@@ -434,7 +434,7 @@ test('SessionNotesTab DAG Tree view hides condensed children under rollups and s
     {
       node_id: 1,
       depth: 0,
-      headline: 'Workflow setup for rusty4444/ares',
+      headline: 'Workflow setup for acme/gateway',
       summary: 'Established Draft-then-HITL workflow.',
       token_count: 420,
       source_token_count: 18000,

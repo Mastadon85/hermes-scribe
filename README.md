@@ -6,6 +6,16 @@ Companion **Pinboard** and strictly read-only **LCM-X Session Notes ("Class Note
 
 ---
 
+## Screenshots
+
+### Tab 1 — Pinboard (Active Pins, Token Budget, Sync Switcher & Checked Archive)
+![Hermes Scribe — Tab 1 Pinboard](assets/screenshot-pinboard.jpg)
+
+### Tab 2 — Session Notes (Read-Only LCM-X DAG Tree & Flat Viewer)
+![Hermes Scribe — Tab 2 Session Notes](assets/screenshot-session-notes.jpg)
+
+---
+
 ## Features
 
 ### Tab 1 — Pinboard
