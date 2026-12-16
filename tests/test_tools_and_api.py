@@ -169,6 +169,37 @@ def test_dashboard_manifest_and_fastapi_routes(
     assert r_turns.json()["total"] == 4
     assert [t["store_id"] for t in r_turns.json()["turns"]] == [1, 2, 3, 4]
 
+    # Promoted pin from LCM-X rollup node 30 supports paginated source lookup (Issue #1)
+    r_prom = client.post(
+        "/api/plugins/hermes-scribe/pinboard/pin",
+        json={
+            "session_id": "sess-demo-001",
+            "text": "Promoted rollup summary note",
+            "category": "note",
+            "source": "user",
+            "source_node_id": 30,
+        },
+    )
+    assert r_prom.status_code == 200
+    prom_pin_id = r_prom.json()["item"]["pin_id"]
+    r_prom_src = client.get(
+        f"/api/plugins/hermes-scribe/pinboard/{prom_pin_id}/source",
+        params={"limit": 2, "offset": 0},
+    )
+    assert r_prom_src.status_code == 200
+    prom_payload = r_prom_src.json()
+    assert prom_payload["kind"] == "lcm_node"
+    assert prom_payload["node_id"] == 30
+    assert prom_payload["total"] == 4
+    assert [t["store_id"] for t in prom_payload["turns"]] == [1, 2]
+    r_prom_more = client.get(
+        f"/api/plugins/hermes-scribe/notes/{prom_payload['node_id']}/turns",
+        params={"limit": 2, "offset": 2},
+    )
+    assert r_prom_more.status_code == 200
+    assert [t["store_id"] for t in r_prom_more.json()["turns"]] == [3, 4]
+    client.delete(f"/api/plugins/hermes-scribe/pinboard/{prom_pin_id}")
+
     # Live sync_mode switch for A/B/C testing
     r_mode = client.post(
         "/api/plugins/hermes-scribe/config/sync-mode",

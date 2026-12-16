@@ -104,13 +104,27 @@ class ScribeRuntime:
         )
         return prov.to_dict()
 
-    def lookup_pin_source(self, pin_id: str, *, window: int = 2) -> dict[str, Any]:
+    def lookup_pin_source(
+        self,
+        pin_id: str,
+        *,
+        window: int = 2,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict[str, Any]:
         item = self.store.get_item(pin_id)
         if item is None:
             raise KeyError(f"Pinboard pin not found: {pin_id}")
         if item.source_node_id is not None:
-            turns = self.lcm_reader().get_node_source_turns(item.source_node_id)
-            return {"kind": "lcm_node", "pin": item.to_dict(), **turns}
+            turns = self.lcm_reader().get_node_source_turns(
+                item.source_node_id, limit=limit, offset=offset
+            )
+            return {
+                "kind": "lcm_node",
+                "node_id": item.source_node_id,
+                "pin": item.to_dict(),
+                **turns,
+            }
         cfg = self.get_config()
         ctx = lookup_message_context(
             session_id=item.session_id,

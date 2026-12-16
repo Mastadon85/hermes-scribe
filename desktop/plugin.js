@@ -61,10 +61,22 @@ export function unwrapApiError(err) {
   return stripped
 }
 
+const CATEGORY_LABELS = Object.fromEntries(CATEGORIES.map(c => [c.id, c.label]))
+
+export function formatCategoryLabel(category) {
+  const key = String(category || 'note').trim().toLowerCase()
+  if (!key) return 'Note'
+  if (CATEGORY_LABELS[key]) return CATEGORY_LABELS[key]
+  return key
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map(part => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
+}
+
 export function formatCompactTokens(count) {
   const n = Number(count)
   if (!Number.isFinite(n) || n <= 0) return '0'
-  if (n >= 10000) return `${(n / 1000).toFixed(1)}k`
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
   return String(Math.round(n))
 }
@@ -400,8 +412,11 @@ export function createScribeApi(restFn) {
     deletePin(pinId) {
       return restFn(`/pinboard/${encodeURIComponent(pinId)}`, { method: 'DELETE' })
     },
-    getPinSource(pinId, windowSize = 2) {
-      return restFn(`/pinboard/${encodeURIComponent(pinId)}/source?window=${windowSize}`)
+    getPinSource(pinId, windowSize = 2, limit = null, offset = null) {
+      const qs = new URLSearchParams({ window: String(windowSize) })
+      if (limit !== null && limit !== undefined) qs.set('limit', String(limit))
+      if (offset !== null && offset !== undefined) qs.set('offset', String(offset))
+      return restFn(`/pinboard/${encodeURIComponent(pinId)}/source?${qs.toString()}`)
     },
     getNotes(sessionId, depth = null) {
       const qs = new URLSearchParams({ session_id: sessionId })
@@ -558,12 +573,34 @@ const CSS_TEXT = `
   background: transparent;
   color: var(--hs-sub);
   border-radius: 6px;
-  padding: 3px 7px;
+  min-height: 24px;
+  min-width: 24px;
+  padding: 3px 8px;
   font-size: 11px;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .hs-icon-btn:hover { color: var(--hs-ink); background: var(--hs-surface); }
 .hs-icon-btn:disabled { opacity: 0.45; cursor: default; }
+.hs-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.hs-tabpanel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .hs-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -646,8 +683,23 @@ const CSS_TEXT = `
 .hs-input:focus, .hs-textarea:focus, .hs-select:focus {
   outline: none;
   border-color: var(--hs-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--hs-accent) 40%, transparent);
+}
+.hs-tab:focus-visible,
+.hs-pill:focus-visible,
+.hs-btn:focus-visible,
+.hs-icon-btn:focus-visible,
+.hs-note-head:focus-visible,
+.hs-checked-toggle:focus-visible,
+.hs-child-toggle:focus-visible,
+.hs-link-btn:focus-visible,
+.hs-checkbox:focus-visible,
+.hs-search-clear:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--hs-accent) 75%, transparent);
+  outline-offset: 1px;
 }
 .hs-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hs-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .hs-row-between { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .hs-btn {
   appearance: none;
@@ -694,11 +746,21 @@ const CSS_TEXT = `
   flex-direction: column;
   gap: 6px;
 }
+.hs-checkbox-hit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  margin: -2px 0 0 -4px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
 .hs-checkbox {
   appearance: auto;
-  margin: 2px 0 0;
-  width: 14px;
-  height: 14px;
+  margin: 0;
+  width: 16px;
+  height: 16px;
   flex-shrink: 0;
   cursor: pointer;
   accent-color: var(--hs-accent);
@@ -761,6 +823,7 @@ const CSS_TEXT = `
 .hs-search-input:focus {
   outline: none;
   border-color: var(--hs-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--hs-accent) 40%, transparent);
 }
 .hs-search-clear {
   position: absolute;
@@ -857,10 +920,10 @@ const CSS_TEXT = `
   word-break: break-word;
 }
 .hs-md-h {
+  margin: 2px 0 0;
   font-weight: 600;
   color: var(--hs-ink);
   font-size: 12.5px;
-  margin-top: 2px;
 }
 .hs-md-p {
   margin: 0;
@@ -1209,6 +1272,8 @@ function installSelectionPill(ctx) {
     if (pillEl) removePill()
   }
 
+  // Pointer/mouse selection triggers the floating pill; touch and keyboard users
+  // can add pins directly via the Pinboard composer or Verbatim Turn Drawer.
   const d1 = ctx.addEventListener(document, 'mouseup', onMouseUp)
   const d2 = ctx.addEventListener(document, 'mousedown', onMouseDown)
   const d3 = ctx.addEventListener(document, 'keydown', onKeyDown)
@@ -1224,20 +1289,83 @@ function installSelectionPill(ctx) {
 
 /* ---------- Verbatim Turn Drawer Component ---------- */
 
+const DRAWER_FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
 export function VerbatimTurnDrawer({ drawer, onClose, onLoadMore, onQuickPin }) {
   const [expandedMap, setExpandedMap] = useState({})
+  const drawerRef = useRef(null)
+  const closeBtnRef = useRef(null)
+  const prevFocusRef = useRef(null)
+  const wasOpenRef = useRef(false)
+  const isOpen = Boolean(drawer)
+
+  useEffect(() => {
+    if (isOpen && !wasOpenRef.current) {
+      prevFocusRef.current = typeof document !== 'undefined' ? document.activeElement : null
+      if (closeBtnRef.current && typeof closeBtnRef.current.focus === 'function') {
+        closeBtnRef.current.focus()
+      }
+    } else if (!isOpen && wasOpenRef.current) {
+      const prev = prevFocusRef.current
+      prevFocusRef.current = null
+      if (prev && typeof prev.focus === 'function' && prev.isConnected !== false) {
+        try {
+          prev.focus()
+        } catch {
+          // Ignore focus restoration errors on detached elements
+        }
+      }
+    }
+    wasOpenRef.current = isOpen
+  }, [isOpen])
+
+  useEffect(() => {
+    if (!isOpen || typeof document === 'undefined') return
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        if (typeof onClose === 'function') onClose()
+        return
+      }
+      if (ev.key === 'Tab' && drawerRef.current) {
+        const focusables = Array.from(
+          drawerRef.current.querySelectorAll(DRAWER_FOCUSABLE_SELECTOR)
+        )
+        if (!focusables.length) return
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        if (ev.shiftKey && document.activeElement === first) {
+          ev.preventDefault()
+          last.focus()
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault()
+          first.focus()
+        }
+      }
+    }
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => document.removeEventListener('keydown', onKeyDown, true)
+  }, [isOpen, onClose])
 
   if (!drawer) return null
   const turns = Array.isArray(drawer.turns) ? drawer.turns : []
-  const hasMore = Number(drawer.total || 0) > turns.length
+  const canPaginate =
+    drawer.canLoadMore !== false &&
+    (drawer.kind === 'node' || drawer.nodeId != null || drawer.kind == null)
+  const hasMore =
+    canPaginate && Number(drawer.total || 0) > turns.length && typeof onLoadMore === 'function'
 
   const toggleTurn = (key) => {
     setExpandedMap(prev => ({ ...prev, [key]: !prev[key] }))
   }
 
   return jsxs('div', {
+    ref: drawerRef,
     className: 'hs-drawer',
     role: 'dialog',
+    'aria-modal': 'true',
     'aria-label': 'Verbatim source turns',
     children: [
       jsxs('div', {
@@ -1255,6 +1383,7 @@ export function VerbatimTurnDrawer({ drawer, onClose, onLoadMore, onQuickPin }) 
             ]
           }),
           jsx('button', {
+            ref: closeBtnRef,
             type: 'button',
             className: 'hs-btn',
             onClick: onClose,
@@ -1363,7 +1492,7 @@ export function MarkdownSummary({ text }) {
     className: 'hs-summary-md',
     children: blocks.map((blk, i) => {
       if (blk.type === 'heading') {
-        return jsx('div', { className: 'hs-md-h', children: renderInlineNodes(blk.text, `h${i}`) }, `b-${i}`)
+        return jsx('h4', { className: 'hs-md-h', children: renderInlineNodes(blk.text, `h${i}`) }, `b-${i}`)
       }
       if (blk.type === 'list') {
         const tag = blk.ordered ? 'ol' : 'ul'
@@ -1559,14 +1688,17 @@ export function PinboardTab({
         children: jsxs('div', {
           className: 'hs-pin-layout',
           children: [
-            jsx('input', {
-              type: 'checkbox',
-              className: 'hs-checkbox',
-              checked: isChecked,
-              disabled: saving,
-              onChange: () => void (isChecked ? handleUncheck(item.pin_id) : handleCheck(item.pin_id)),
+            jsx('label', {
+              className: 'hs-checkbox-hit',
               title: isChecked ? 'Restore pin to active Pinboard' : 'Check off pin (move to Checked archive)',
-              'aria-label': isChecked ? 'Uncheck pin' : 'Check off pin'
+              children: jsx('input', {
+                type: 'checkbox',
+                className: 'hs-checkbox',
+                checked: isChecked,
+                disabled: saving,
+                onChange: () => void (isChecked ? handleUncheck(item.pin_id) : handleCheck(item.pin_id)),
+                'aria-label': isChecked ? 'Uncheck pin' : 'Check off pin'
+              })
             }),
             jsxs('div', {
               className: 'hs-pin-main',
@@ -1578,12 +1710,12 @@ export function PinboardTab({
                       className: 'hs-row',
                       children: [
                         jsx('span', { className: `hs-badge src-${item.source || 'user'}`, children: srcLabel }),
-                        jsx('span', { className: 'hs-badge', children: item.category || 'note' }),
+                        jsx('span', { className: 'hs-badge', children: formatCategoryLabel(item.category) }),
                         jsx('span', { className: 'hs-meta', children: `${item.est_tokens || 0} tok` })
                       ]
                     }),
                     jsxs('div', {
-                      className: 'hs-row',
+                      className: 'hs-actions',
                       children: [
                         hasSource
                           ? jsx('button', {
@@ -1608,6 +1740,7 @@ export function PinboardTab({
                           disabled: saving,
                           onClick: () => void handleUnpin(item.pin_id),
                           title: 'Delete pin permanently',
+                          'aria-label': 'Delete pin permanently',
                           children: '×'
                         })
                       ]
@@ -1621,6 +1754,8 @@ export function PinboardTab({
                         jsx('textarea', {
                           className: 'hs-textarea',
                           rows: 3,
+                          placeholder: 'Edit pin text…',
+                          'aria-label': 'Edit pin text',
                           value: editText,
                           onChange: e => setEditText(e.target.value)
                         }),
@@ -1629,6 +1764,7 @@ export function PinboardTab({
                           children: [
                             jsx('select', {
                               className: 'hs-select',
+                              'aria-label': 'Edit pin category',
                               value: editCategory,
                               onChange: e => setEditCategory(e.target.value),
                               children: PIN_CATEGORIES.map(cat =>
@@ -1748,6 +1884,7 @@ export function PinboardTab({
             className: 'hs-textarea',
             rows: 2,
             placeholder: 'Pin a constraint, decision, or spec (or highlight text in chat)…',
+            'aria-label': 'New pin text',
             value: draftText,
             onChange: e => setDraftText(e.target.value)
           }),
@@ -1785,7 +1922,7 @@ export function PinboardTab({
                   ? totalChecked > 0
                     ? 'All pins checked off. Expand Checked below or add a new pin above.'
                     : 'No pins yet. Add one above, highlight text in chat, or promote a chunk from Session Notes.'
-                  : `No active pins in "${categoryFilter}".`
+                  : `No active pins in "${formatCategoryLabel(categoryFilter)}".`
             })
           : jsx('div', {
               style: { display: 'flex', flexDirection: 'column', gap: '8px' },
@@ -1821,7 +1958,7 @@ export function PinboardTab({
                 ? checkedItems.length === 0
                   ? jsx('div', {
                       className: 'hs-meta',
-                      children: `No checked pins in "${categoryFilter}".`
+                      children: `No checked pins in "${formatCategoryLabel(categoryFilter)}".`
                     })
                   : jsx('div', {
                       style: { display: 'flex', flexDirection: 'column', gap: '6px' },
@@ -2122,6 +2259,14 @@ export function ScribePane() {
   const [notesError, setNotesError] = useState('')
   const [drawer, setDrawer] = useState(null)
 
+  const activeSessionRef = useRef(sessionId)
+  activeSessionRef.current = sessionId
+  const pinboardReqIdRef = useRef(0)
+  const notesReqIdRef = useRef(0)
+  const drawerReqIdRef = useRef(0)
+  const pinboardTabRef = useRef(null)
+  const notesTabRef = useRef(null)
+
   const api = useMemo(() => {
     try {
       return getApi()
@@ -2131,36 +2276,50 @@ export function ScribePane() {
   }, [])
 
   const loadPinboard = useCallback(async () => {
-    if (!sessionId || !api) {
+    const reqId = ++pinboardReqIdRef.current
+    const targetSid = sessionId
+    if (!targetSid || !api) {
       setPinboardData(null)
+      setSpLoading(false)
       return
     }
     setSpLoading(true)
     try {
-      const res = await api.getPinboard(sessionId)
+      const res = await api.getPinboard(targetSid)
+      if (reqId !== pinboardReqIdRef.current || activeSessionRef.current !== targetSid) return
       setPinboardData(res)
       setSpError('')
     } catch (err) {
+      if (reqId !== pinboardReqIdRef.current || activeSessionRef.current !== targetSid) return
       setSpError(unwrapApiError(err))
     } finally {
-      setSpLoading(false)
+      if (reqId === pinboardReqIdRef.current && activeSessionRef.current === targetSid) {
+        setSpLoading(false)
+      }
     }
   }, [sessionId, api])
 
   const loadNotes = useCallback(async () => {
-    if (!sessionId || !api) {
+    const reqId = ++notesReqIdRef.current
+    const targetSid = sessionId
+    if (!targetSid || !api) {
       setNotesData(null)
+      setNotesLoading(false)
       return
     }
     setNotesLoading(true)
     try {
-      const res = await api.getNotes(sessionId)
+      const res = await api.getNotes(targetSid)
+      if (reqId !== notesReqIdRef.current || activeSessionRef.current !== targetSid) return
       setNotesData(res)
       setNotesError('')
     } catch (err) {
+      if (reqId !== notesReqIdRef.current || activeSessionRef.current !== targetSid) return
       setNotesError(unwrapApiError(err))
     } finally {
-      setNotesLoading(false)
+      if (reqId === notesReqIdRef.current && activeSessionRef.current === targetSid) {
+        setNotesLoading(false)
+      }
     }
   }, [sessionId, api])
 
@@ -2169,9 +2328,19 @@ export function ScribePane() {
     void loadNotes()
   }, [loadPinboard, loadNotes])
 
+  const closeDrawer = useCallback(() => {
+    drawerReqIdRef.current += 1
+    setDrawer(null)
+  }, [])
+
   useEffect(() => {
+    drawerReqIdRef.current += 1
     setDrawer(null)
     setHasUnreadNotes(false)
+    setPinboardData(null)
+    setNotesData(null)
+    setSpError('')
+    setNotesError('')
     refreshAll()
   }, [sessionId, refreshAll])
 
@@ -2212,9 +2381,12 @@ export function ScribePane() {
 
   const openNodeTurns = async (note) => {
     if (!api) return
+    const reqId = ++drawerReqIdRef.current
+    const targetSid = sessionId
     setDrawer({
       kind: 'node',
       nodeId: note.node_id,
+      canLoadMore: true,
       title: `Depth ${note.depth || 0} · ${note.headline || `Node #${note.node_id}`}`,
       loading: true,
       error: '',
@@ -2224,9 +2396,11 @@ export function ScribePane() {
     })
     try {
       const res = await api.getNodeTurns(note.node_id, 60, 0)
+      if (reqId !== drawerReqIdRef.current || activeSessionRef.current !== targetSid) return
       setDrawer({
         kind: 'node',
         nodeId: note.node_id,
+        canLoadMore: true,
         title: `Depth ${note.depth || 0} · ${note.headline || `Node #${note.node_id}`}`,
         loading: false,
         error: res.error || '',
@@ -2235,15 +2409,21 @@ export function ScribePane() {
         offset: (res.turns || []).length
       })
     } catch (err) {
+      if (reqId !== drawerReqIdRef.current || activeSessionRef.current !== targetSid) return
       setDrawer(prev => (prev ? { ...prev, loading: false, error: unwrapApiError(err) } : null))
     }
   }
 
-  const loadMoreNodeTurns = async () => {
-    if (!api || !drawer || drawer.kind !== 'node' || drawer.loading) return
+  const loadMoreDrawerTurns = async () => {
+    if (!api || !drawer || !drawer.canLoadMore || drawer.nodeId == null || drawer.loading) return
+    const reqId = ++drawerReqIdRef.current
+    const targetSid = sessionId
+    const nodeId = drawer.nodeId
+    const nextOffset = drawer.offset || (Array.isArray(drawer.turns) ? drawer.turns.length : 0)
     setDrawer(prev => (prev ? { ...prev, loading: true } : null))
     try {
-      const res = await api.getNodeTurns(drawer.nodeId, 60, drawer.offset || 0)
+      const res = await api.getNodeTurns(nodeId, 60, nextOffset)
+      if (reqId !== drawerReqIdRef.current || activeSessionRef.current !== targetSid) return
       setDrawer(prev =>
         prev
           ? {
@@ -2251,36 +2431,50 @@ export function ScribePane() {
               loading: false,
               turns: [...prev.turns, ...(res.turns || [])],
               total: res.total ?? prev.total,
-              offset: (prev.offset || 0) + (res.turns || []).length
+              offset: nextOffset + (res.turns || []).length
             }
           : null
       )
     } catch (err) {
+      if (reqId !== drawerReqIdRef.current || activeSessionRef.current !== targetSid) return
       setDrawer(prev => (prev ? { ...prev, loading: false, error: unwrapApiError(err) } : null))
     }
   }
 
   const openPinSource = async (item) => {
     if (!api) return
+    const reqId = ++drawerReqIdRef.current
+    const targetSid = sessionId
     setDrawer({
       kind: 'pin',
+      nodeId: item.source_node_id ?? null,
+      canLoadMore: item.source_node_id != null,
       title: 'Pin Source Context',
       loading: true,
       error: '',
       turns: [],
-      total: 0
+      total: 0,
+      offset: 0
     })
     try {
-      const res = await api.getPinSource(item.pin_id, 2)
+      const res = await api.getPinSource(item.pin_id, 2, 60, 0)
+      if (reqId !== drawerReqIdRef.current || activeSessionRef.current !== targetSid) return
+      const resolvedNodeId =
+        res.kind === 'lcm_node' ? (res.node_id ?? item.source_node_id ?? null) : null
+      const pageTurns = res.turns || []
       setDrawer({
         kind: 'pin',
+        nodeId: resolvedNodeId,
+        canLoadMore: resolvedNodeId != null,
         title: res.kind === 'lcm_node' ? 'Promoted Note Source Turns' : 'Source Message Context',
         loading: false,
         error: res.error || '',
-        turns: res.turns || [],
-        total: res.total || (res.turns || []).length
+        turns: pageTurns,
+        total: res.total || pageTurns.length,
+        offset: pageTurns.length
       })
     } catch (err) {
+      if (reqId !== drawerReqIdRef.current || activeSessionRef.current !== targetSid) return
       setDrawer(prev => (prev ? { ...prev, loading: false, error: unwrapApiError(err) } : null))
     }
   }
@@ -2306,24 +2500,54 @@ export function ScribePane() {
     }
   }
 
+  const handleTabKeyDown = (ev) => {
+    const order = ['pinboard', 'notes']
+    const refs = { pinboard: pinboardTabRef, notes: notesTabRef }
+    const idx = order.indexOf(activeTab)
+    let nextTab = null
+    if (ev.key === 'ArrowRight') nextTab = order[(idx + 1) % order.length]
+    else if (ev.key === 'ArrowLeft') nextTab = order[(idx - 1 + order.length) % order.length]
+    else if (ev.key === 'Home') nextTab = order[0]
+    else if (ev.key === 'End') nextTab = order[order.length - 1]
+    if (!nextTab) return
+    ev.preventDefault()
+    setActiveTab(nextTab)
+    if (nextTab === 'notes') setHasUnreadNotes(false)
+    refs[nextTab]?.current?.focus?.()
+  }
+
   const pinCount = Number(pinboardData?.active_count || 0)
   const noteCount = Array.isArray(notesData?.notes) ? notesData.notes.length : 0
+  const activeTabId = activeTab === 'pinboard' ? 'hs-tab-pinboard' : 'hs-tab-notes'
+  const activePanelId = activeTab === 'pinboard' ? 'hs-panel-pinboard' : 'hs-panel-notes'
 
   return jsxs('div', {
     className: 'hs-root',
     children: [
       jsx(StyleTag, {}),
+      jsx('span', {
+        className: 'hs-sr-only',
+        role: 'status',
+        'aria-live': 'polite',
+        children: hasUnreadNotes ? 'New LCM-X session notes available.' : ''
+      }),
       jsxs('div', {
         className: 'hs-header',
         children: [
           jsxs('div', {
             className: 'hs-tabs',
             role: 'tablist',
+            'aria-label': 'Scribe views',
+            onKeyDown: handleTabKeyDown,
             children: [
               jsxs('button', {
+                ref: pinboardTabRef,
+                id: 'hs-tab-pinboard',
                 type: 'button',
                 role: 'tab',
                 'aria-selected': activeTab === 'pinboard',
+                'aria-controls': 'hs-panel-pinboard',
+                tabIndex: activeTab === 'pinboard' ? 0 : -1,
                 className: `hs-tab${activeTab === 'pinboard' ? ' active' : ''}`,
                 onClick: () => setActiveTab('pinboard'),
                 children: [
@@ -2332,9 +2556,13 @@ export function ScribePane() {
                 ]
               }),
               jsxs('button', {
+                ref: notesTabRef,
+                id: 'hs-tab-notes',
                 type: 'button',
                 role: 'tab',
                 'aria-selected': activeTab === 'notes',
+                'aria-controls': 'hs-panel-notes',
+                tabIndex: activeTab === 'notes' ? 0 : -1,
                 className: `hs-tab${activeTab === 'notes' ? ' active' : ''}`,
                 onClick: () => {
                   setActiveTab('notes')
@@ -2347,7 +2575,13 @@ export function ScribePane() {
                     ? jsx('span', {
                         className: 'hs-unread-dot',
                         title: 'New LCM-X session notes available',
-                        'aria-label': 'New session notes available'
+                        'aria-hidden': 'true'
+                      })
+                    : null,
+                  hasUnreadNotes
+                    ? jsx('span', {
+                        className: 'hs-sr-only',
+                        children: ', new session notes available'
                       })
                     : null
                 ]
@@ -2360,39 +2594,46 @@ export function ScribePane() {
             onClick: refreshAll,
             disabled: !sessionId,
             title: 'Refresh Pinboard and Session Notes',
+            'aria-label': 'Refresh Pinboard and Session Notes',
             children: '↻'
           })
         ]
       }),
-      !sessionId
-        ? jsx('div', {
-            className: 'hs-body',
-            children: jsx('div', {
-              className: 'hs-empty',
-              children: 'Open a chat session to use Scribe Pinboard and Session Notes.'
+      jsx('div', {
+        id: activePanelId,
+        role: 'tabpanel',
+        'aria-labelledby': activeTabId,
+        className: 'hs-tabpanel',
+        children: !sessionId
+          ? jsx('div', {
+              className: 'hs-body',
+              children: jsx('div', {
+                className: 'hs-empty',
+                children: 'Open a chat session to use Scribe Pinboard and Session Notes.'
+              })
             })
-          })
-        : activeTab === 'pinboard'
-          ? jsx(PinboardTab, {
-              sessionId,
-              data: pinboardData,
-              loading: spLoading,
-              error: spError,
-              api,
-              onReload: loadPinboard,
-              onOpenPinSource: openPinSource
-            })
-          : jsx(SessionNotesTab, {
-              data: notesData,
-              loading: notesLoading,
-              error: notesError,
-              onPromote: handlePromoteNote,
-              onOpenNodeTurns: openNodeTurns
-            }),
+          : activeTab === 'pinboard'
+            ? jsx(PinboardTab, {
+                sessionId,
+                data: pinboardData,
+                loading: spLoading,
+                error: spError,
+                api,
+                onReload: loadPinboard,
+                onOpenPinSource: openPinSource
+              })
+            : jsx(SessionNotesTab, {
+                data: notesData,
+                loading: notesLoading,
+                error: notesError,
+                onPromote: handlePromoteNote,
+                onOpenNodeTurns: openNodeTurns
+              })
+      }),
       jsx(VerbatimTurnDrawer, {
         drawer,
-        onClose: () => setDrawer(null),
-        onLoadMore: loadMoreNodeTurns,
+        onClose: closeDrawer,
+        onLoadMore: loadMoreDrawerTurns,
         onQuickPin: handleQuickPinFromDrawer
       })
     ]
@@ -2429,10 +2670,13 @@ export default {
       notifySubscribers(EVENT_CONFIG, payload)
     })
     // Gentle safety poll only — live updates arrive via gateway events above.
-    ctx.setInterval(() => notifySubscribers('poll', null), FALLBACK_POLL_MS)
+    const stopPoll = ctx.setInterval(() => notifySubscribers('poll', null), FALLBACK_POLL_MS)
 
     const disposePill = installSelectionPill(ctx)
     ctx.onDispose(() => {
+      if (typeof stopPoll === 'function') {
+        stopPoll()
+      }
       disposePill()
       try {
         ctx.pet?.clear?.('scribe')
@@ -2470,7 +2714,7 @@ export default {
       data: {
         id: 'open-scribe',
         label: 'Open Scribe (Pinboard & Session Notes)',
-        keywords: ['scribe', 'pinboard', 'pinboard', 'session notes', 'lcm'],
+        keywords: ['scribe', 'pinboard', 'session notes', 'lcm', 'notes'],
         run: () => {
           try {
             host?.undismissPane?.(PANE_FULL_ID)

@@ -264,10 +264,15 @@ def delete_pinboard_pin(pin_id: str) -> dict[str, Any]:
 
 
 @router.get("/pinboard/{pin_id}/source")
-def get_pinboard_pin_source(pin_id: str, window: int = Query(2, ge=0, le=10)) -> dict[str, Any]:
+def get_pinboard_pin_source(
+    pin_id: str,
+    window: int = Query(2, ge=0, le=10),
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> dict[str, Any]:
     rt = _runtime()
     try:
-        data = rt.lookup_pin_source(pin_id, window=window)
+        data = rt.lookup_pin_source(pin_id, window=window, limit=limit, offset=offset)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"ok": True, **data}

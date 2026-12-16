@@ -26,7 +26,7 @@ Companion **Pinboard** and strictly read-only **LCM-X Session Notes ("Class Note
   - `header_rewrite` — Ephemerally upserts `[Active Pinboard]` in the outgoing `llm_request` system/header slot without duplicating `api_content`.
   - `pull_tool_with_flag` — Emits a 1-line `[Pinboard updated ...]` flag on changes so Hermes pulls via `scribe_pinboard(action="read")` only when relevant.
 - **75% budget-pressure nudge** in `pre_llm_call` prompting Hermes to check off finished or superseded pins before hitting `max_tokens`.
-- **Highlight-to-Pin + Copy floating pill** inside the chat transcript, resolving exact message provenance server-side without brittle DOM scraping.
+- **Highlight-to-Pin + Copy floating pill** inside the chat transcript (pointer/mouse drag; touch and keyboard users can pin via the Pinboard composer or Verbatim Turn Drawer), resolving exact message provenance server-side without brittle DOM scraping.
 - **`clarify` decision tracking** (`clarify_decision_capture`: `agent_nudge` default | `auto_pin` | `off`) capturing submitted lasting decisions while filtering out binary Yes/No/Proceed confirmations.
 
 ### Tab 2 — Session Notes ("Class Notes" — Read-Only LCM-X Viewer)

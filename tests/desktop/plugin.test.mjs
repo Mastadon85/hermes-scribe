@@ -527,3 +527,149 @@ test('SessionNotesTab DAG Tree view hides condensed children under rollups and s
   assert.match(text, /Issue #563 timeline scrubber redesign/)
   assert.equal(text.includes('Jump-to-latest scrollbar bugfix'), false)
 })
+
+function findElements(node, predicate, acc = []) {
+  if (!node || typeof node !== 'object') return acc
+  if (Array.isArray(node)) {
+    for (const child of node) findElements(child, predicate, acc)
+    return acc
+  }
+  if (predicate(node)) acc.push(node)
+  if (node.props && node.props.children) {
+    findElements(node.props.children, predicate, acc)
+  }
+  return acc
+}
+
+test('Impeccable audit fixes (#1-#6): pagination, labels, ARIA tabs, category badges, semantics, and cleanup', async () => {
+  // #1: Promoted-pin drawer shows Load More when backed by an LCM node, hides when non-paginatable
+  const promotedPinDrawer = pluginMod.VerbatimTurnDrawer({
+    drawer: {
+      kind: 'pin',
+      nodeId: 30,
+      canLoadMore: true,
+      title: 'Promoted Note Source Turns',
+      loading: false,
+      error: '',
+      total: 120,
+      offset: 60,
+      turns: [{ store_id: 1, role: 'user', content: 'Turn 1' }]
+    },
+    onClose: () => {},
+    onLoadMore: () => {},
+    onQuickPin: () => {}
+  })
+  assert.equal(promotedPinDrawer.props['aria-modal'], 'true')
+  assert.match(flattenText(promotedPinDrawer), /Load more turns \(119 remaining\)/)
+
+  const stateMsgPinDrawer = pluginMod.VerbatimTurnDrawer({
+    drawer: {
+      kind: 'pin',
+      nodeId: null,
+      canLoadMore: false,
+      title: 'Source Message Context',
+      loading: false,
+      error: '',
+      total: 5,
+      offset: 1,
+      turns: [{ store_id: 1, role: 'user', content: 'Turn 1' }]
+    },
+    onClose: () => {},
+    onLoadMore: () => {},
+    onQuickPin: () => {}
+  })
+  assert.equal(flattenText(stateMsgPinDrawer).includes('Load more turns'), false)
+
+  // #1 API helper supports limit/offset on getPinSource
+  const calls = []
+  const api = pluginMod.createScribeApi(async (reqPath) => {
+    calls.push(reqPath)
+    return { ok: true }
+  })
+  await api.getPinSource('pin_1', 2, 60, 0)
+  assert.equal(calls[0], '/pinboard/pin_1/source?window=2&limit=60&offset=0')
+
+  // #2 & #6: Draft textarea has aria-label and card badges format category labels (parking_lot -> Parking Lot)
+  assert.equal(pluginMod.formatCategoryLabel('parking_lot'), 'Parking Lot')
+  assert.equal(pluginMod.formatCategoryLabel('constraint'), 'Constraint')
+
+  const pinVnode = pluginMod.PinboardTab({
+    sessionId: 'sess-1',
+    data: {
+      sync_mode: 'header_plus_tail_delta',
+      est_tokens: 40,
+      max_tokens: 1500,
+      active_count: 1,
+      checked_count: 0,
+      items: [
+        {
+          pin_id: 'pin_pl',
+          text: 'Revisit retry backoff later.',
+          category: 'parking_lot',
+          source: 'user',
+          status: 'active',
+          est_tokens: 10
+        }
+      ],
+      checked_items: []
+    },
+    loading: false,
+    error: '',
+    api,
+    onReload: async () => {},
+    onOpenPinSource: () => {}
+  })
+  const textareas = findElements(pinVnode, el => el.type === 'textarea')
+  assert.ok(textareas.length >= 1)
+  assert.equal(textareas[0].props['aria-label'], 'New pin text')
+
+  const pinText = flattenText(pinVnode)
+  assert.match(pinText, /Parking Lot/)
+  assert.equal(pinText.includes('parking_lot'), false)
+
+  // #5: ScribePane wires complete ARIA tablist -> tab (id, aria-controls) -> tabpanel (id, aria-labelledby) + status region
+  const paneVnode = pluginMod.ScribePane()
+  const tabs = findElements(paneVnode, el => el.props?.role === 'tab')
+  const panels = findElements(paneVnode, el => el.props?.role === 'tabpanel')
+  const statuses = findElements(paneVnode, el => el.props?.role === 'status')
+  assert.equal(tabs.length, 2)
+  assert.equal(tabs[0].props.id, 'hs-tab-pinboard')
+  assert.equal(tabs[0].props['aria-controls'], 'hs-panel-pinboard')
+  assert.equal(tabs[1].props.id, 'hs-tab-notes')
+  assert.equal(tabs[1].props['aria-controls'], 'hs-panel-notes')
+  assert.equal(panels.length, 1)
+  assert.equal(panels[0].props.id, 'hs-panel-pinboard')
+  assert.equal(panels[0].props['aria-labelledby'], 'hs-tab-pinboard')
+  assert.equal(statuses.length, 1)
+
+  // #6: Markdown headings render semantic <h4> elements instead of <div>
+  const mdVnode = pluginMod.MarkdownSummary({ text: '### Migration Plan\n- Step 1' })
+  const h4s = findElements(mdVnode, el => el.type === 'h4')
+  assert.equal(h4s.length, 1)
+  assert.match(flattenText(h4s[0]), /Migration Plan/)
+
+  // #6: Palette keywords have no duplicates and ctx.setInterval disposer is called on dispose
+  let intervalDisposed = false
+  let disposeFn = null
+  const registered = []
+  pluginDefault.register({
+    rest: async () => ({ ok: true }),
+    onEvent: () => () => {},
+    setInterval: () => () => {
+      intervalDisposed = true
+    },
+    setTimeout: () => () => {},
+    addEventListener: () => () => {},
+    onDispose: fn => {
+      disposeFn = fn
+    },
+    register: contrib => {
+      registered.push(contrib)
+      return () => {}
+    }
+  })
+  const palette = registered.find(c => c.area === 'palette')
+  assert.equal(new Set(palette.data.keywords).size, palette.data.keywords.length)
+  disposeFn()
+  assert.equal(intervalDisposed, true)
+})
