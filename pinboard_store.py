@@ -969,3 +969,119 @@ class PinboardStore:
             }
         finally:
             conn.close()
+
+    def get_telemetry_breakdown(
+        self,
+        session_id: str,
+        *,
+        sync_mode: str,
+        max_tokens: int = 1500,
+    ) -> dict[str, Any]:
+        """Compute Pinboard budget breakdown and A/B/C KV-cache sync stats for one session."""
+        active_items = self.list_items(session_id, status="active") if session_id else []
+        checked_count = self.count_checked(session_id) if session_id else 0
+        state = self.get_session_state(session_id) if session_id else None
+        est_tokens = sum(i.est_tokens for i in active_items)
+        safe_max = max(1, int(max_tokens))
+        budget_pct = round(min(100.0, (est_tokens / safe_max) * 100.0), 1)
+
+        by_category: dict[str, dict[str, int]] = {}
+        by_source: dict[str, dict[str, int]] = {
+            "user": {"count": 0, "est_tokens": 0},
+            "agent": {"count": 0, "est_tokens": 0},
+            "auto": {"count": 0, "est_tokens": 0},
+        }
+        for item in active_items:
+            cat_bucket = by_category.setdefault(item.category, {"count": 0, "est_tokens": 0})
+            cat_bucket["count"] += 1
+            cat_bucket["est_tokens"] += item.est_tokens
+            src_bucket = by_source.setdefault(item.source, {"count": 0, "est_tokens": 0})
+            src_bucket["count"] += 1
+            src_bucket["est_tokens"] += item.est_tokens
+
+        pinboard_payload = {
+            "active_count": len(active_items),
+            "checked_count": checked_count,
+            "est_tokens": est_tokens,
+            "max_tokens": safe_max,
+            "budget_pct": budget_pct,
+            "version": state.current_version if state else 0,
+            "by_category": by_category,
+            "by_source": by_source,
+        }
+
+        conn = self._connect()
+        try:
+            turn_rows = (
+                conn.execute(
+                    """
+                    SELECT sync_mode, event_type, injected_tokens_est,
+                           active_pin_count, pinboard_version
+                      FROM sync_metrics
+                     WHERE session_id = ?
+                       AND event_type NOT IN ('tool_read', 'post_compaction')
+                     ORDER BY id ASC
+                    """,
+                    (session_id,),
+                ).fetchall()
+                if session_id
+                else []
+            )
+        finally:
+            conn.close()
+
+        turn_count = len(turn_rows)
+        cache_clean_turns = 0
+        total_injected = 0
+        est_full_rewrite = 0
+        last_full_tokens = est_tokens
+        prev_header_version: Optional[int] = None
+
+        for row in turn_rows:
+            r_mode = str(row["sync_mode"] or "")
+            ev = str(row["event_type"] or "")
+            inj = max(0, int(row["injected_tokens_est"] or 0))
+            pin_cnt = max(0, int(row["active_pin_count"] or 0))
+            pin_ver = int(row["pinboard_version"] or 0)
+            total_injected += inj
+
+            if ev == "full_inject" and inj > 0:
+                last_full_tokens = inj
+
+            if r_mode == "header_rewrite":
+                if ev == "noop":
+                    cache_clean_turns += 1
+                elif ev == "full_inject":
+                    if prev_header_version is not None and pin_ver == prev_header_version:
+                        cache_clean_turns += 1
+                    prev_header_version = pin_ver
+                else:
+                    cache_clean_turns += 1
+            else:
+                # header_plus_tail_delta & pull_tool_with_flag preserve prompt prefix on
+                # noop, delta_inject, flag_inject, and budget_nudge; full_inject anchors.
+                if ev != "full_inject":
+                    cache_clean_turns += 1
+
+            if pin_cnt > 0 or inj > 0:
+                est_full_rewrite += max(last_full_tokens, inj)
+
+        cache_clean_pct: Optional[float] = (
+            round((cache_clean_turns / turn_count) * 100.0, 1) if turn_count > 0 else None
+        )
+        avg_injected = round(total_injected / turn_count, 1) if turn_count > 0 else 0.0
+        est_saved = max(0, est_full_rewrite - total_injected)
+        metrics_summary = self.get_metrics_summary(session_id=session_id, limit=50) if session_id else {"by_mode": {}}
+
+        sync_payload = {
+            "sync_mode": sync_mode,
+            "turn_count": turn_count,
+            "cache_clean_turns": cache_clean_turns,
+            "cache_clean_pct": cache_clean_pct,
+            "total_injected_tokens": total_injected,
+            "avg_injected_tokens_per_turn": avg_injected,
+            "est_full_rewrite_tokens": est_full_rewrite,
+            "est_tokens_saved": est_saved,
+            "by_mode": metrics_summary.get("by_mode") or {},
+        }
+        return {"pinboard": pinboard_payload, "sync": sync_payload}

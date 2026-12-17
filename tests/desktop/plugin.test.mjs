@@ -632,11 +632,13 @@ test('Impeccable audit fixes (#1-#6): pagination, labels, ARIA tabs, category ba
   const tabs = findElements(paneVnode, el => el.props?.role === 'tab')
   const panels = findElements(paneVnode, el => el.props?.role === 'tabpanel')
   const statuses = findElements(paneVnode, el => el.props?.role === 'status')
-  assert.equal(tabs.length, 2)
+  assert.equal(tabs.length, 3)
   assert.equal(tabs[0].props.id, 'hs-tab-pinboard')
   assert.equal(tabs[0].props['aria-controls'], 'hs-panel-pinboard')
   assert.equal(tabs[1].props.id, 'hs-tab-notes')
   assert.equal(tabs[1].props['aria-controls'], 'hs-panel-notes')
+  assert.equal(tabs[2].props.id, 'hs-tab-metrics')
+  assert.equal(tabs[2].props['aria-controls'], 'hs-panel-metrics')
   assert.equal(panels.length, 1)
   assert.equal(panels[0].props.id, 'hs-panel-pinboard')
   assert.equal(panels[0].props['aria-labelledby'], 'hs-tab-pinboard')
@@ -672,4 +674,142 @@ test('Impeccable audit fixes (#1-#6): pagination, labels, ARIA tabs, category ba
   assert.equal(new Set(palette.data.keywords).size, palette.data.keywords.length)
   disposeFn()
   assert.equal(intervalDisposed, true)
+})
+
+test('Tab 3 MetricsTab renders pure-SVG cockpit with LCM-X, degrades cleanly without LCM-X, and formats exports', async () => {
+  const calls = []
+  const api = pluginMod.createScribeApi(async (reqPath) => {
+    calls.push(reqPath)
+    return { ok: true }
+  })
+  await api.getTelemetry('sess-m1')
+  assert.equal(calls[0], '/telemetry?session_id=sess-m1')
+
+  const fullTelemetry = {
+    session_id: 'sess-m1',
+    lcm: {
+      available: true,
+      node_count: 15,
+      frontier_count: 15,
+      total_raw_tokens: 340500,
+      frontier_summary_tokens: 17291,
+      reclaimed_tokens: 323209,
+      compression_ratio: 19.7,
+      saved_pct: 94.9,
+      total_messages: 1062,
+      wall_duration_min: 173.0,
+      cadence: { avg_min: 11.5, avg_msgs: 70.8 },
+      depth_counts: { d0: 15, d1: 0, d2_plus: 0 },
+      frontier_depth_counts: { d0: 15, d1: 0, d2_plus: 0 },
+      avg_leaf_tokens: 1153,
+      d0_rollup_warning: true,
+      peak_burn: {
+        node_id: 5,
+        index: 5,
+        tok_per_min: 5766.7,
+        start_iso: '2026-12-16T22:18:00+00:00',
+        headline: 'Tool output burst'
+      },
+      series: [
+        {
+          index: 1,
+          node_id: 1,
+          depth: 0,
+          start_iso: '2026-12-16T21:39:00+00:00',
+          end_iso: '2026-12-16T21:45:00+00:00',
+          duration_min: 6.0,
+          raw_tokens: 21900,
+          summary_tokens: 1500,
+          ratio: 14.6,
+          tok_per_min: 3650.0,
+          msg_count: 36,
+          headline: 'Gateway cutover verified'
+        },
+        {
+          index: 2,
+          node_id: 5,
+          depth: 0,
+          start_iso: '2026-12-16T22:18:00+00:00',
+          end_iso: '2026-12-16T22:21:00+00:00',
+          duration_min: 3.0,
+          raw_tokens: 17300,
+          summary_tokens: 588,
+          ratio: 29.4,
+          tok_per_min: 5766.7,
+          msg_count: 22,
+          headline: 'Tool output burst'
+        }
+      ]
+    },
+    pinboard: {
+      active_count: 7,
+      checked_count: 2,
+      est_tokens: 412,
+      max_tokens: 1500,
+      budget_pct: 27.5,
+      version: 9,
+      by_category: { constraint: { count: 3, est_tokens: 200 }, parking_lot: { count: 2, est_tokens: 100 } },
+      by_source: {
+        user: { count: 4, est_tokens: 260 },
+        agent: { count: 2, est_tokens: 110 },
+        auto: { count: 1, est_tokens: 42 }
+      }
+    },
+    sync: {
+      sync_mode: 'header_plus_tail_delta',
+      turn_count: 25,
+      cache_clean_turns: 21,
+      cache_clean_pct: 84.0,
+      total_injected_tokens: 1600,
+      avg_injected_tokens_per_turn: 64.0,
+      est_full_rewrite_tokens: 15800,
+      est_tokens_saved: 14200
+    }
+  }
+
+  // 1) Render with full LCM-X + Pinboard telemetry
+  const fullVnode = pluginMod.MetricsTab({
+    data: fullTelemetry,
+    loading: false,
+    error: '',
+    api,
+    onReload: async () => {},
+    onJumpToNote: () => {}
+  })
+  const fullText = flattenText(fullVnode)
+  assert.match(fullText, /19\.7×/)
+  assert.match(fullText, /94\.9% saved/)
+  assert.match(fullText, /323\.2k tok/)
+  assert.match(fullText, /15 D0 · 0 rollups/)
+  assert.match(fullText, /84%/)
+  assert.match(fullText, /Compaction Ledger \(2\)/)
+  assert.match(fullText, /Parking Lot 2/)
+  assert.match(fullText, /Copy MD/)
+  assert.match(fullText, /Copy JSON/)
+  const svgs = findElements(fullVnode, el => el.type === 'svg')
+  assert.ok(svgs.length >= 3, `Expected >= 3 inline SVGs (pulse, burn strip, radial arc), got ${svgs.length}`)
+
+  // 2) Render standalone when lcm is null (no lcm.db)
+  const soloVnode = pluginMod.MetricsTab({
+    data: { ...fullTelemetry, lcm: null },
+    loading: false,
+    error: '',
+    api,
+    onReload: async () => {},
+    onJumpToNote: () => {}
+  })
+  const soloText = flattenText(soloVnode)
+  assert.match(soloText, /Pinboard & KV-Cache/)
+  assert.match(soloText, /84%/)
+  assert.equal(soloText.includes('Compaction Pulse'), false)
+
+  // 3) Export formatters (Markdown + JSON) & burn velocity color
+  const md = pluginMod.formatTelemetryMarkdown(fullTelemetry)
+  assert.match(md, /# Hermes Scribe — Session Telemetry/)
+  assert.match(md, /19\.7×/)
+  assert.match(md, /## Compaction Ledger/)
+  assert.match(md, /Gateway cutover verified/)
+  const parsedJson = JSON.parse(pluginMod.formatTelemetryJson(fullTelemetry))
+  assert.equal(parsedJson.lcm.compression_ratio, 19.7)
+  assert.ok(pluginMod.burnVelocityColor(5766, 5766).includes('--hs-danger'))
 })
