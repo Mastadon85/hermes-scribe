@@ -812,4 +812,6 @@ test('Tab 3 MetricsTab renders pure-SVG cockpit with LCM-X, degrades cleanly wit
   const parsedJson = JSON.parse(pluginMod.formatTelemetryJson(fullTelemetry))
   assert.equal(parsedJson.lcm.compression_ratio, 19.7)
   assert.ok(pluginMod.burnVelocityColor(5766, 5766).includes('--hs-danger'))
+  assert.equal(pluginMod.formatCompactTokens(1025500), '1.03M')
+  assert.equal(pluginMod.formatCompactTokens(998800), '998.8k')
 })

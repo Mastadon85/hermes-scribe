@@ -18,6 +18,7 @@ import json
 import logging
 import re
 import sqlite3
+import statistics
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -636,10 +637,7 @@ class LcmSessionNotesReader:
             span_min = max(0.0, (max(valid_ends) - min(valid_starts)) / 60.0)
             wall_duration_min = round(span_min, 1)
             if len(valid_durations) > 0:
-                avg_min = round(
-                    (span_min / len(valid_durations)) if span_min > 0 else (sum(valid_durations) / len(valid_durations)),
-                    1,
-                )
+                avg_min = round(float(statistics.median(valid_durations)), 1)
 
         avg_msgs = round(total_messages / len(series), 1) if series else 0.0
         d0_rollup_warning = (

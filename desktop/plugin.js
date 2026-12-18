@@ -77,6 +77,7 @@ export function formatCategoryLabel(category) {
 export function formatCompactTokens(count) {
   const n = Number(count)
   if (!Number.isFinite(n) || n <= 0) return '0'
+  if (n >= 1000000) return `${(n / 1000000).toFixed(2)}M`
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
   return String(Math.round(n))
 }

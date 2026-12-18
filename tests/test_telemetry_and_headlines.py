@@ -155,6 +155,8 @@ def test_telemetry_math_clamping_sentinels_and_d0_warning(scribe_pkg, temp_herme
     assert tel["compression_ratio"] == round(tel["total_raw_tokens"] / tel["frontier_summary_tokens"], 1)
     assert tel["depth_counts"] == {"d0": 10, "d1": 0, "d2_plus": 0}
     assert tel["d0_rollup_warning"] is True
+    # Median cadence ignores short/long outliers (durations: 6m, 0.167m, 7x 10m -> median 10.0m)
+    assert tel["cadence"]["avg_min"] == 10.0
 
     by_id = {pt["node_id"]: pt for pt in tel["series"]}
     # Node 2 clamped to 1.0 min -> 12000 tok/min (not 72000)
