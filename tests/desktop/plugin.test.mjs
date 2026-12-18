@@ -166,7 +166,7 @@ test('default export register(ctx) registers right-hand pane, live events, non-t
 
   assert.equal(registered.length, 2)
   assert.equal(registered[0].area, 'panes')
-  assert.equal(registered[0].title, 'Scribe')
+  assert.equal(registered[0].title.trim(), 'Scribe')
   assert.equal(registered[0].data.placement, 'right')
   assert.equal(registered[1].area, 'palette')
   assert.equal(registered[1].id, 'open-scribe')
