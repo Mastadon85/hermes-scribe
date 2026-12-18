@@ -3877,7 +3877,7 @@ export default {
     ctx.register({
       id: 'pane',
       area: 'panes',
-      title: '  Scribe',
+      title: '📌 Scribe',
       data: { placement: 'right', width: '380px' },
       render: () => jsx(ScribePane, {})
     })
