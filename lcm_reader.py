@@ -18,6 +18,7 @@ import json
 import logging
 import re
 import sqlite3
+import statistics
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -33,12 +34,21 @@ _MARKDOWN_DECOR_RE = re.compile(r"(?:\*\*?|__|`)")
 _WHITESPACE_RE = re.compile(r"\s+")
 _GENERIC_HEADLINE_LABELS = frozenset({
     "goal",
+    "user goal",
     "summary",
     "overview",
     "context",
     "current state",
     "notes",
     "active task",
+    "active focus",
+    "active decisions & commitments",
+    "active decisions and commitments",
+    "completed (this session)",
+    "compressed conversation state",
+    "commands / state",
+    "commands/state",
+    "historical task snapshot",
     "arc-level outcomes",
     "arc level outcomes",
     "outcomes",
@@ -57,7 +67,7 @@ _GENERIC_HEADLINE_LABELS = frozenset({
     "constraints",
 })
 _GENERIC_PREFIX_RE = re.compile(
-    r"^(?:current\s+state|active\s+task|arc[- ]level\s+outcomes|goal|summary|overview|status|topic|focus)\s*[:—-]\s*",
+    r"^(?:current\s+state|active\s+task|active\s+focus|user\s+goal|completed\s*\(this\s+session\)|arc[- ]level\s+outcomes|goal|summary|overview|status|topic|focus)\s*[:—-]\s*",
     re.IGNORECASE,
 )
 
@@ -488,6 +498,175 @@ class LcmSessionNotesReader:
             }
         finally:
             conn.close()
+
+    def get_session_telemetry(
+        self,
+        session_id: str,
+        *,
+        d0_warning_threshold: int = 10,
+    ) -> Optional[dict[str, Any]]:
+        """Aggregate read-only LCM-X compaction & DAG telemetry for a session.
+
+        Returns ``None`` gracefully when ``lcm.db`` is missing, unreadable, or has
+        zero summary nodes for the session. Excludes sentinel timestamps
+        (``<= 2000-01-02``) from velocity/cadence math and clamps burn velocity
+        denominators to ``max(duration_min, 1.0)``.
+        """
+        listing = self.list_session_notes(session_id)
+        if not listing.get("available"):
+            return None
+        notes: list[dict[str, Any]] = list(listing.get("notes") or [])
+        if not notes:
+            return None
+
+        condensed_ids: set[int] = set()
+        for n in notes:
+            if int(n.get("depth") or 0) > 0:
+                for cid in n.get("child_node_ids") or []:
+                    try:
+                        condensed_ids.add(int(cid))
+                    except (TypeError, ValueError):
+                        continue
+
+        frontier_nodes = [n for n in notes if int(n["node_id"]) not in condensed_ids]
+        d0_nodes = [n for n in notes if int(n.get("depth") or 0) == 0]
+
+        def _bucket_depths(items: list[dict[str, Any]]) -> dict[str, int]:
+            d0 = d1 = d2_plus = 0
+            for it in items:
+                d = int(it.get("depth") or 0)
+                if d <= 0:
+                    d0 += 1
+                elif d == 1:
+                    d1 += 1
+                else:
+                    d2_plus += 1
+            return {"d0": d0, "d1": d1, "d2_plus": d2_plus}
+
+        depth_counts = _bucket_depths(notes)
+        frontier_depth_counts = _bucket_depths(frontier_nodes)
+
+        # Base compaction series: Depth-0 leaves carry raw turn token counts;
+        # fall back to frontier nodes only if a synthetic fixture has no Depth-0 leaves.
+        compaction_nodes = d0_nodes if d0_nodes else frontier_nodes
+        compaction_nodes = sorted(
+            compaction_nodes,
+            key=lambda n: (
+                n["event_time_end"]
+                if n.get("event_time_end") is not None
+                else (n["event_time_start"] if n.get("event_time_start") is not None else float("inf")),
+                int(n["node_id"]),
+            ),
+        )
+
+        total_raw_tokens = sum(max(0, int(n.get("source_token_count") or 0)) for n in compaction_nodes)
+        total_messages = sum(max(0, int(n.get("source_count") or 0)) for n in compaction_nodes)
+        frontier_summary_tokens = sum(max(0, int(n.get("token_count") or 0)) for n in frontier_nodes)
+        reclaimed_tokens = max(0, total_raw_tokens - frontier_summary_tokens)
+        compression_ratio = (
+            round(total_raw_tokens / frontier_summary_tokens, 1)
+            if frontier_summary_tokens > 0 and total_raw_tokens > 0
+            else 0.0
+        )
+        saved_pct = (
+            round((reclaimed_tokens / total_raw_tokens) * 100.0, 1)
+            if total_raw_tokens > 0
+            else 0.0
+        )
+        avg_leaf_tokens = (
+            round(sum(max(0, int(n.get("token_count") or 0)) for n in d0_nodes) / len(d0_nodes))
+            if d0_nodes
+            else 0
+        )
+
+        series: list[dict[str, Any]] = []
+        valid_starts: list[float] = []
+        valid_ends: list[float] = []
+        valid_durations: list[float] = []
+        peak_burn: Optional[dict[str, Any]] = None
+
+        for idx, n in enumerate(compaction_nodes, start=1):
+            start_ts = _parse_real_timestamp(n.get("event_time_start"))
+            end_ts = _parse_real_timestamp(n.get("event_time_end"))
+            raw_tok = max(0, int(n.get("source_token_count") or 0))
+            sum_tok = max(0, int(n.get("token_count") or 0))
+            msg_cnt = max(0, int(n.get("source_count") or 0))
+            ratio = round(raw_tok / sum_tok, 1) if sum_tok > 0 and raw_tok > 0 else 0.0
+
+            duration_min: Optional[float] = None
+            tok_per_min: Optional[float] = None
+            if start_ts is not None and end_ts is not None and end_ts >= start_ts:
+                raw_dur_min = (end_ts - start_ts) / 60.0
+                clamped_min = max(raw_dur_min, 1.0)
+                duration_min = round(clamped_min, 2)
+                tok_per_min = round(raw_tok / clamped_min, 1)
+                valid_starts.append(start_ts)
+                valid_ends.append(end_ts)
+                valid_durations.append(raw_dur_min)
+
+            point = {
+                "index": idx,
+                "node_id": int(n["node_id"]),
+                "depth": int(n.get("depth") or 0),
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "start_iso": _iso_or_none(start_ts),
+                "end_iso": _iso_or_none(end_ts),
+                "duration_min": duration_min,
+                "raw_tokens": raw_tok,
+                "summary_tokens": sum_tok,
+                "ratio": ratio,
+                "tok_per_min": tok_per_min,
+                "msg_count": msg_cnt,
+                "headline": str(n.get("headline") or "Session summary"),
+            }
+            series.append(point)
+            if tok_per_min is not None and (peak_burn is None or tok_per_min > float(peak_burn["tok_per_min"])):
+                peak_burn = {
+                    "node_id": int(n["node_id"]),
+                    "index": idx,
+                    "tok_per_min": tok_per_min,
+                    "start_ts": start_ts,
+                    "start_iso": _iso_or_none(start_ts),
+                    "headline": str(n.get("headline") or "Session summary"),
+                }
+
+        wall_duration_min: Optional[float] = None
+        avg_min: Optional[float] = None
+        if valid_starts and valid_ends:
+            span_min = max(0.0, (max(valid_ends) - min(valid_starts)) / 60.0)
+            wall_duration_min = round(span_min, 1)
+            if len(valid_durations) > 0:
+                avg_min = round(float(statistics.median(valid_durations)), 1)
+
+        avg_msgs = round(total_messages / len(series), 1) if series else 0.0
+        d0_rollup_warning = (
+            frontier_depth_counts["d0"] >= max(1, int(d0_warning_threshold))
+            and (depth_counts["d1"] + depth_counts["d2_plus"]) == 0
+        )
+
+        return {
+            "available": True,
+            "node_count": len(notes),
+            "frontier_count": len(frontier_nodes),
+            "total_raw_tokens": total_raw_tokens,
+            "frontier_summary_tokens": frontier_summary_tokens,
+            "reclaimed_tokens": reclaimed_tokens,
+            "compression_ratio": compression_ratio,
+            "saved_pct": saved_pct,
+            "total_messages": total_messages,
+            "wall_duration_min": wall_duration_min,
+            "cadence": {
+                "avg_min": avg_min,
+                "avg_msgs": avg_msgs,
+            },
+            "depth_counts": depth_counts,
+            "frontier_depth_counts": frontier_depth_counts,
+            "avg_leaf_tokens": avg_leaf_tokens,
+            "d0_rollup_warning": d0_rollup_warning,
+            "peak_burn": peak_burn,
+            "series": series,
+        }
 
     def _resolve_state_msg_ids_by_uids(self, uids: list[str]) -> dict[str, int]:
         """Optionally map 32-hex ``message_uid`` values to global ``state.db`` ``messages.id``."""

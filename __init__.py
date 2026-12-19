@@ -144,6 +144,22 @@ class ScribeRuntime:
     def notify_notes_updated(self, session_id: str) -> None:
         self._broadcaster("notes_updated", {"session_id": session_id})
 
+    def get_session_telemetry(self, session_id: str) -> dict[str, Any]:
+        """Aggregate read-only LCM-X, Pinboard, and KV-cache sync telemetry in one call."""
+        cfg = self.get_config()
+        lcm_payload = self.lcm_reader().get_session_telemetry(session_id) if session_id else None
+        pb_and_sync = self.store.get_telemetry_breakdown(
+            session_id,
+            sync_mode=cfg.sync_mode,
+            max_tokens=cfg.max_tokens,
+        )
+        return {
+            "session_id": session_id,
+            "lcm": lcm_payload,
+            "pinboard": pb_and_sync["pinboard"],
+            "sync": pb_and_sync["sync"],
+        }
+
 
 def ensure_runtime(
     *,

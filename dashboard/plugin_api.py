@@ -312,6 +312,13 @@ def get_metrics(
     return {"ok": True, "active_sync_mode": cfg.sync_mode, **summary}
 
 
+@router.get("/telemetry")
+def get_telemetry(session_id: str = Query(..., min_length=1)) -> dict[str, Any]:
+    rt = _runtime()
+    data = rt.get_session_telemetry(session_id)
+    return {"ok": True, **data}
+
+
 @router.get("/config")
 def get_config() -> dict[str, Any]:
     rt = _runtime()

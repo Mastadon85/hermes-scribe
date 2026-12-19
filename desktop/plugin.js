@@ -77,6 +77,7 @@ export function formatCategoryLabel(category) {
 export function formatCompactTokens(count) {
   const n = Number(count)
   if (!Number.isFinite(n) || n <= 0) return '0'
+  if (n >= 1000000) return `${(n / 1000000).toFixed(2)}M`
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
   return String(Math.round(n))
 }
@@ -384,6 +385,84 @@ export function computePillPosition(mousePos, rect, viewport, pillSize = { width
   return { left, top: Math.round(Math.max(margin, top)) }
 }
 
+export function burnVelocityColor(tokPerMin, maxTokPerMin) {
+  const val = Number(tokPerMin)
+  const cap = Number(maxTokPerMin)
+  if (!Number.isFinite(val) || val <= 0 || !Number.isFinite(cap) || cap <= 0) {
+    return 'color-mix(in srgb, var(--hs-ink) 12%, transparent)'
+  }
+  const t = Math.max(0, Math.min(1, val / cap))
+  if (t >= 0.8) return 'color-mix(in srgb, var(--hs-danger) 82%, var(--hs-warn))'
+  if (t >= 0.55) return 'color-mix(in srgb, var(--hs-warn) 82%, var(--hs-accent))'
+  if (t >= 0.3) return 'color-mix(in srgb, var(--hs-accent) 70%, transparent)'
+  return 'color-mix(in srgb, var(--hs-accent) 32%, transparent)'
+}
+
+export function formatTelemetryMarkdown(telemetry) {
+  if (!telemetry || typeof telemetry !== 'object') return ''
+  const lines = ['# Hermes Scribe — Session Telemetry']
+  const sid = telemetry.session_id || ''
+  if (sid) lines.push(`- **Session:** \`${sid}\``)
+  const lcm = telemetry.lcm
+  if (lcm) {
+    const ratio = Number(lcm.compression_ratio || 0).toFixed(1)
+    const saved = Number(lcm.saved_pct || 0).toFixed(1)
+    const cadMin = lcm.cadence?.avg_min != null ? `${Number(lcm.cadence.avg_min).toFixed(1)} min` : 'n/a'
+    const cadMsgs = lcm.cadence?.avg_msgs != null ? `${Number(lcm.cadence.avg_msgs).toFixed(1)} msgs` : 'n/a'
+    lines.push(
+      `- **Compression:** ${ratio}× (${saved}% saved · ${formatCompactTokens(lcm.total_raw_tokens)} → ${formatCompactTokens(lcm.frontier_summary_tokens)} tok · ${formatCompactTokens(lcm.reclaimed_tokens)} reclaimed)`
+    )
+    lines.push(
+      `- **Cadence:** avg ${cadMin} / ${cadMsgs} per compaction (${lcm.total_messages || 0} msgs across ${lcm.node_count || 0} nodes)`
+    )
+    const dc = lcm.depth_counts || { d0: 0, d1: 0, d2_plus: 0 }
+    lines.push(`- **DAG Depths:** D0=${dc.d0 || 0}, D1=${dc.d1 || 0}, D2+=${dc.d2_plus || 0} (frontier=${formatCompactTokens(lcm.frontier_summary_tokens)} tok)`)
+    if (lcm.peak_burn) {
+      const peakAt = formatShortTime(lcm.peak_burn.start_iso)
+      lines.push(
+        `- **Peak Burn Velocity:** ${formatCompactTokens(lcm.peak_burn.tok_per_min)} tok/min${peakAt ? ` @ ${peakAt}` : ''} (#${lcm.peak_burn.index || lcm.peak_burn.node_id})`
+      )
+    }
+  } else {
+    lines.push('- **LCM-X Compaction:** Not available / 0 summaries yet')
+  }
+
+  const pb = telemetry.pinboard
+  const sync = telemetry.sync
+  if (pb) {
+    lines.push(
+      `- **Pinboard:** ${pb.est_tokens || 0} / ${pb.max_tokens || 1500} tok (${Number(pb.budget_pct || 0).toFixed(1)}% · ${pb.active_count || 0} active, ${pb.checked_count || 0} checked)`
+    )
+  }
+  if (sync) {
+    const cleanStr = sync.cache_clean_pct != null ? `${Number(sync.cache_clean_pct).toFixed(1)}%` : 'n/a'
+    lines.push(
+      `- **KV-Cache Sync (${sync.sync_mode || 'header_plus_tail_delta'}):** ${cleanStr} cache-clean turns (${sync.turn_count || 0} turns · avg ${Number(sync.avg_injected_tokens_per_turn || 0).toFixed(1)} tok/turn · ~${formatCompactTokens(sync.est_tokens_saved || 0)} tok saved)`
+    )
+  }
+
+  const series = Array.isArray(lcm?.series) ? lcm.series : []
+  if (series.length > 0) {
+    lines.push('')
+    lines.push('## Compaction Ledger')
+    lines.push('| # | Time | Raw → Sum | Ratio | tok/m | Msgs | Topic |')
+    lines.push('| --- | --- | --- | --- | --- | --- | --- |')
+    for (const pt of series) {
+      const timeRange = formatTimeRange(pt.start_iso, pt.end_iso) || '—'
+      const rawSum = `${formatCompactTokens(pt.raw_tokens)} → ${formatCompactTokens(pt.summary_tokens)}`
+      const ratioStr = pt.ratio ? `${Number(pt.ratio).toFixed(1)}×` : '—'
+      const velStr = pt.tok_per_min != null ? `${formatCompactTokens(pt.tok_per_min)}` : '—'
+      const topic = String(pt.headline || '').replace(/\|/g, '\\|')
+      lines.push(`| ${pt.index} | ${timeRange} | ${rawSum} | ${ratioStr} | ${velStr} | ${pt.msg_count || 0} | ${topic} |`)
+    }
+  }
+  return lines.join('\n')
+}
+
+export function formatTelemetryJson(telemetry) {
+  return JSON.stringify(telemetry || {}, null, 2)
+}
+
 export function createScribeApi(restFn) {
   return {
     getPinboard(sessionId, category = null, status = 'active', query = null) {
@@ -425,6 +504,10 @@ export function createScribeApi(restFn) {
     },
     getNodeTurns(nodeId, limit = 60, offset = 0) {
       return restFn(`/notes/${encodeURIComponent(String(nodeId))}/turns?limit=${limit}&offset=${offset}`)
+    },
+    getTelemetry(sessionId) {
+      const qs = new URLSearchParams({ session_id: sessionId })
+      return restFn(`/telemetry?${qs.toString()}`)
     },
     getConfig() {
       return restFn('/config')
@@ -531,20 +614,21 @@ const CSS_TEXT = `
   border-bottom: 1px solid var(--hs-border);
   flex-shrink: 0;
 }
-.hs-tabs { display: flex; gap: 4px; }
+.hs-tabs { display: flex; gap: 3px; min-width: 0; }
 .hs-tab {
   appearance: none;
   border: 1px solid transparent;
   background: transparent;
   color: var(--hs-muted);
-  padding: 4px 9px;
+  padding: 4px 7px;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 .hs-tab:hover { color: var(--hs-ink); background: var(--hs-surface); }
 .hs-tab.active {
@@ -733,6 +817,10 @@ const CSS_TEXT = `
 .hs-card.checked {
   opacity: 0.72;
   background: color-mix(in srgb, var(--hs-ink) 1.5%, transparent);
+}
+.hs-card.jump-highlight {
+  border-color: var(--hs-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--hs-accent) 32%, transparent);
 }
 .hs-pin-layout {
   display: flex;
@@ -1022,6 +1110,166 @@ const CSS_TEXT = `
   font-size: 11.5px;
   color: var(--hs-sub);
   margin: 0;
+}
+/* --- Tab 3: Metrics Pure-SVG Cockpit --- */
+.hs-m-card {
+  border: 1px solid var(--hs-border);
+  border-radius: 8px;
+  padding: 8px 9px;
+  background: color-mix(in srgb, var(--hs-ink) 3%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.hs-m-title {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--hs-muted);
+}
+.hs-m-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.hs-m-kpi {
+  border: 1px solid var(--hs-border);
+  border-radius: 7px;
+  padding: 7px 7px 6px;
+  background: var(--hs-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.hs-m-kpi-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--hs-ink);
+  line-height: 1.2;
+}
+.hs-m-kpi-sub {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  color: var(--hs-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hs-m-ghost-track {
+  height: 8px;
+  border-radius: 999px;
+  background: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--hs-ink) 8%, transparent),
+    color-mix(in srgb, var(--hs-ink) 8%, transparent) 4px,
+    color-mix(in srgb, var(--hs-ink) 14%, transparent) 4px,
+    color-mix(in srgb, var(--hs-ink) 14%, transparent) 8px
+  );
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--hs-border) 80%, transparent);
+}
+.hs-m-ghost-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--hs-accent);
+  min-width: 3px;
+}
+.hs-m-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+.hs-m-tooltip {
+  font-size: 11px;
+  color: var(--hs-sub);
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--hs-surface);
+  border: 1px solid var(--hs-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.hs-m-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.hs-m-warn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid color-mix(in srgb, var(--hs-warn) 60%, transparent);
+  background: color-mix(in srgb, var(--hs-warn) 14%, transparent);
+  color: var(--hs-warn);
+}
+.hs-m-depth-row {
+  display: grid;
+  grid-template-columns: 30px 1fr 26px;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+}
+.hs-m-depth-track {
+  height: 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--hs-ink) 10%, transparent);
+  overflow: hidden;
+}
+.hs-m-depth-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+.hs-m-seg-bar {
+  height: 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--hs-ink) 12%, transparent);
+  overflow: hidden;
+  display: flex;
+}
+.hs-m-seg-user { background: var(--hs-accent); height: 100%; }
+.hs-m-seg-agent { background: var(--hs-ok); height: 100%; }
+.hs-m-seg-auto { background: var(--hs-warn); height: 100%; }
+.hs-m-kv-grid {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.hs-m-ledger-wrap {
+  max-height: 220px;
+  overflow-y: auto;
+  border-top: 1px solid var(--hs-border);
+  padding-top: 6px;
+}
+.hs-m-ledger {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+}
+.hs-m-ledger th {
+  text-align: left;
+  color: var(--hs-muted);
+  font-weight: 600;
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--hs-border);
+}
+.hs-m-ledger td {
+  padding: 4px 4px;
+  color: var(--hs-sub);
+  border-bottom: 1px solid color-mix(in srgb, var(--hs-border) 50%, transparent);
+  white-space: nowrap;
+}
+.hs-m-ledger tr.clickable { cursor: pointer; }
+.hs-m-ledger tr.clickable:hover td {
+  color: var(--hs-ink);
+  background: var(--hs-surface);
 }
 .hs-float-pill {
   position: fixed;
@@ -1979,7 +2227,9 @@ export function SessionNotesTab({
   loading,
   error,
   onPromote,
-  onOpenNodeTurns
+  onOpenNodeTurns,
+  focusNodeId = null,
+  focusNodeSeq = 0
 }) {
   const [viewMode, setViewMode] = useState('tree')
   const [depthFilter, setDepthFilter] = useState('all')
@@ -1987,6 +2237,8 @@ export function SessionNotesTab({
   const [expandedIds, setExpandedIds] = useState({})
   const [expandedChildrenIds, setExpandedChildrenIds] = useState({})
   const [promotingId, setPromotingId] = useState(null)
+  const [highlightedNodeId, setHighlightedNodeId] = useState(null)
+  const cardRefs = useRef({})
 
   const allNotes = Array.isArray(data?.notes) ? data.notes : []
   const hasRollups = useMemo(() => allNotes.some(n => Number(n.depth || 0) > 0), [allNotes])
@@ -1994,6 +2246,39 @@ export function SessionNotesTab({
     () => buildNotesDagTree(allNotes),
     [allNotes]
   )
+
+  useEffect(() => {
+    if (focusNodeId == null || !focusNodeSeq) return
+    const targetId = Number(focusNodeId)
+    setSearchQuery('')
+    setExpandedIds(prev => ({ ...prev, [targetId]: true }))
+    // Expand any parent rollups containing targetId so the card is visible in Tree view.
+    const parentsToOpen = {}
+    for (const [parentId, kids] of childrenByParentId.entries()) {
+      if (kids.some(k => Number(k.node_id) === targetId)) {
+        parentsToOpen[parentId] = true
+      }
+    }
+    if (Object.keys(parentsToOpen).length > 0) {
+      setExpandedChildrenIds(prev => ({ ...prev, ...parentsToOpen }))
+    }
+    setHighlightedNodeId(targetId)
+    const timer = setTimeout(() => {
+      const el = cardRefs.current[targetId]
+      if (el && typeof el.scrollIntoView === 'function') {
+        try {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        } catch {
+          el.scrollIntoView()
+        }
+      }
+    }, 40)
+    const clearTimer = setTimeout(() => setHighlightedNodeId(null), 2400)
+    return () => {
+      clearTimeout(timer)
+      clearTimeout(clearTimer)
+    }
+  }, [focusNodeId, focusNodeSeq, childrenByParentId])
   const { visibleFrontier, autoExpandParentIds } = useMemo(
     () => filterNotesTreeByQuery(frontierNotes, childrenByParentId, searchQuery),
     [frontierNotes, childrenByParentId, searchQuery]
@@ -2052,7 +2337,11 @@ export function SessionNotesTab({
     return jsxs(
       'div',
       {
-        className: 'hs-card',
+        ref: el => {
+          if (el) cardRefs.current[note.node_id] = el
+          else delete cardRefs.current[note.node_id]
+        },
+        className: `hs-card${highlightedNodeId === Number(note.node_id) ? ' jump-highlight' : ''}`,
         children: [
           jsxs('button', {
             type: 'button',
@@ -2242,7 +2531,816 @@ export function SessionNotesTab({
   })
 }
 
-/* ---------- Root Two-Tab Side Pane ---------- */
+/* ---------- Tab 3: Metrics (Pure-SVG Telemetry Cockpit) ---------- */
+
+function copyTextToClipboard(text) {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard.writeText(text).then(() => true).catch(() => false)
+  }
+  return Promise.resolve(false)
+}
+
+export function MetricsTab({
+  data,
+  loading,
+  error,
+  api,
+  onReload,
+  onJumpToNote
+}) {
+  const [pulseMetric, setPulseMetric] = useState('ratio')
+  const [hoveredIdx, setHoveredIdx] = useState(null)
+  const [showLedger, setShowLedger] = useState(false)
+  const [copyFeedback, setCopyFeedback] = useState('')
+  const [savingMode, setSavingMode] = useState(false)
+
+  const lcm = data?.lcm || null
+  const pb = data?.pinboard || null
+  const sync = data?.sync || null
+  const series = Array.isArray(lcm?.series) ? lcm.series : []
+
+  const handleCopy = async (kind) => {
+    const payload = kind === 'json' ? formatTelemetryJson(data) : formatTelemetryMarkdown(data)
+    const ok = await copyTextToClipboard(payload)
+    setCopyFeedback(ok ? (kind === 'json' ? 'Copied JSON!' : 'Copied MD!') : 'Clipboard unavailable')
+    setTimeout(() => setCopyFeedback(''), 1800)
+  }
+
+  const handleSyncModeChange = async (ev) => {
+    const nextMode = ev.target.value
+    if (!api || savingMode) return
+    setSavingMode(true)
+    try {
+      await api.setSyncMode(nextMode)
+      if (typeof onReload === 'function') await onReload()
+    } catch {
+      // Non-fatal; next refresh restores state
+    } finally {
+      setSavingMode(false)
+    }
+  }
+
+  if (error) {
+    return jsx('div', {
+      className: 'hs-body',
+      children: jsx('div', { className: 'hs-error', children: error })
+    })
+  }
+  if (loading && !data) {
+    return jsx('div', {
+      className: 'hs-body',
+      children: jsx('div', { className: 'hs-empty', children: 'Loading session telemetry…' })
+    })
+  }
+  if (!data) {
+    return jsx('div', {
+      className: 'hs-body',
+      children: jsx('div', { className: 'hs-empty', children: 'No telemetry available for this session yet.' })
+    })
+  }
+
+  // --- Module 2: Compaction Pulse SVG geometry ---
+  const chartW = 336
+  const chartH = 112
+  const padL = 30
+  const padR = 8
+  const padT = 10
+  const padB = 20
+  const plotW = chartW - padL - padR
+  const plotH = chartH - padT - padB
+  const maxRaw = Math.max(1, ...series.map(p => Number(p.raw_tokens || 0)))
+  const metricValue = (pt) => {
+    if (pulseMetric === 'size') return Number(pt.summary_tokens || 0)
+    if (pulseMetric === 'msgs') return Number(pt.msg_count || 0)
+    return Number(pt.ratio || 0)
+  }
+  const maxVal = Math.max(1, ...series.map(metricValue))
+  const formatAxisVal = (v) => {
+    if (pulseMetric === 'ratio') return `${Math.round(v)}×`
+    if (pulseMetric === 'size') return formatCompactTokens(v)
+    return String(Math.round(v))
+  }
+  const slotW = series.length > 0 ? plotW / series.length : plotW
+  const barW = Math.max(4, Math.min(18, slotW * 0.52))
+  const points = series.map((pt, i) => {
+    const cx = padL + slotW * i + slotW / 2
+    const val = metricValue(pt)
+    const cy = padT + plotH - (val / maxVal) * plotH
+    const rawH = (Number(pt.raw_tokens || 0) / maxRaw) * (plotH * 0.62)
+    return { pt, i, cx, cy, rawH, rawY: padT + plotH - rawH }
+  })
+  const polylinePts = points.map(p => `${p.cx.toFixed(1)},${p.cy.toFixed(1)}`).join(' ')
+  const hoveredPoint =
+    hoveredIdx !== null && series[hoveredIdx] ? series[hoveredIdx] : null
+
+  const firstTimeLabel = series.length ? formatShortTime(series[0].start_iso || series[0].end_iso) : ''
+  const midTimeLabel =
+    series.length >= 3
+      ? formatShortTime(series[Math.floor(series.length / 2)].end_iso || series[Math.floor(series.length / 2)].start_iso)
+      : ''
+  const lastTimeLabel =
+    series.length >= 2
+      ? formatShortTime(series[series.length - 1].end_iso || series[series.length - 1].start_iso)
+      : ''
+
+  // --- Module 3: Burn Velocity Strip geometry ---
+  const timedSeries = series.filter(p => p.tok_per_min != null && p.duration_min != null)
+  const maxBurn = Math.max(1, ...timedSeries.map(p => Number(p.tok_per_min || 0)))
+  const totalTimedMin = Math.max(
+    1,
+    timedSeries.reduce((sum, p) => sum + Math.max(1, Number(p.duration_min || 1)), 0)
+  )
+  const stripW = 336
+  const stripH = 18
+  const stripSegments = []
+  let cursorX = 0
+  for (const pt of timedSeries) {
+    const segW = Math.max(6, (Math.max(1, Number(pt.duration_min || 1)) / totalTimedMin) * stripW)
+    stripSegments.push({ pt, x: cursorX, w: segW })
+    cursorX += segW
+  }
+  const scaleX = cursorX > 0 ? stripW / cursorX : 1
+
+  // --- Module 4: DAG Depth Gauge ---
+  const depthCounts = lcm?.depth_counts || { d0: 0, d1: 0, d2_plus: 0 }
+  const maxDepthCount = Math.max(1, depthCounts.d0 || 0, depthCounts.d1 || 0, depthCounts.d2_plus || 0)
+
+  // --- Module 5: Pinboard + KV-Cache Radial Arc ---
+  const pbEst = Number(pb?.est_tokens || 0)
+  const pbMax = Math.max(1, Number(pb?.max_tokens || 1500))
+  const pbPct = Math.min(100, Math.round((pbEst / pbMax) * 100))
+  const bySource = pb?.by_source || {}
+  const userTok = Number(bySource.user?.est_tokens || 0)
+  const agentTok = Number(bySource.agent?.est_tokens || 0)
+  const autoTok = Number(bySource.auto?.est_tokens || 0)
+  const userW = Math.min(100, (userTok / pbMax) * 100)
+  const agentW = Math.min(100 - userW, (agentTok / pbMax) * 100)
+  const autoW = Math.min(100 - userW - agentW, (autoTok / pbMax) * 100)
+  const activeCategories = Object.entries(pb?.by_category || {}).filter(([, v]) => Number(v?.count || 0) > 0)
+
+  const cacheCleanPct = sync?.cache_clean_pct
+  const arcR = 38
+  const arcLen = Math.PI * arcR
+  const arcFillLen = cacheCleanPct != null ? (Math.max(0, Math.min(100, Number(cacheCleanPct))) / 100) * arcLen : 0
+
+  const liveFootprintPct =
+    lcm && Number(lcm.total_raw_tokens || 0) > 0
+      ? Math.min(100, (Number(lcm.frontier_summary_tokens || 0) / Number(lcm.total_raw_tokens || 1)) * 100)
+      : 0
+
+  const maxLedgerRatio = Math.max(1, ...series.map(p => Number(p.ratio || 0)))
+
+  return jsxs('div', {
+    className: 'hs-body',
+    children: [
+      !lcm
+        ? jsx('div', {
+            className: 'hs-hint',
+            children:
+              'LCM-X compaction telemetry appears once summary chunks exist in lcm.db. Pinboard & KV-Cache telemetry is live below.'
+          })
+        : null,
+
+      // Module 1: Hero KPIs + Proportional Ghost Bar
+      lcm
+        ? jsxs('div', {
+            className: 'hs-m-card',
+            children: [
+              jsxs('div', {
+                className: 'hs-m-kpi-grid',
+                children: [
+                  jsxs('div', {
+                    className: 'hs-m-kpi',
+                    children: [
+                      jsx('span', { className: 'hs-m-title', children: 'Compression' }),
+                      jsx('span', {
+                        className: 'hs-m-kpi-val',
+                        children: `${Number(lcm.compression_ratio || 0).toFixed(1)}×`
+                      }),
+                      jsx('span', {
+                        className: 'hs-m-kpi-sub',
+                        children: `${Number(lcm.saved_pct || 0).toFixed(1)}% saved`
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'hs-m-kpi',
+                    children: [
+                      jsx('span', { className: 'hs-m-title', children: 'Reclaimed' }),
+                      jsx('span', {
+                        className: 'hs-m-kpi-val',
+                        children: `${formatCompactTokens(lcm.reclaimed_tokens)} tok`
+                      }),
+                      jsx('span', {
+                        className: 'hs-m-kpi-sub',
+                        children: `${formatCompactTokens(lcm.total_raw_tokens)} → ${formatCompactTokens(lcm.frontier_summary_tokens)}`
+                      })
+                    ]
+                  }),
+                  jsxs('div', {
+                    className: 'hs-m-kpi',
+                    children: [
+                      jsx('span', { className: 'hs-m-title', children: 'Cadence' }),
+                      jsx('span', {
+                        className: 'hs-m-kpi-val',
+                        children:
+                          lcm.cadence?.avg_min != null
+                            ? `${Number(lcm.cadence.avg_min).toFixed(1)}m`
+                            : '—'
+                      }),
+                      jsx('span', {
+                        className: 'hs-m-kpi-sub',
+                        children: `${(lcm.total_messages || 0).toLocaleString()} msgs`
+                      })
+                    ]
+                  })
+                ]
+              }),
+              jsxs('div', {
+                style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+                children: [
+                  jsxs('div', {
+                    className: 'hs-row-between',
+                    children: [
+                      jsx('span', { className: 'hs-m-title', children: 'Live Footprint vs. Raw History' }),
+                      jsx('span', {
+                        className: 'hs-meta hs-m-mono',
+                        children: `${liveFootprintPct.toFixed(1)}% (${formatCompactTokens(lcm.frontier_summary_tokens)} / ${formatCompactTokens(lcm.total_raw_tokens)})`
+                      })
+                    ]
+                  }),
+                  jsx('div', {
+                    className: 'hs-m-ghost-track',
+                    role: 'img',
+                    'aria-label': `Live summary footprint is ${liveFootprintPct.toFixed(1)}% of total raw history`,
+                    children: jsx('div', {
+                      className: 'hs-m-ghost-fill',
+                      style: { width: `${Math.max(1.5, liveFootprintPct)}%` }
+                    })
+                  })
+                ]
+              })
+            ]
+          })
+        : null,
+
+      // Module 2: Compaction Pulse Dual-Layer SVG Chart
+      lcm && series.length > 0
+        ? jsxs('div', {
+            className: 'hs-m-card',
+            children: [
+              jsxs('div', {
+                className: 'hs-row-between',
+                children: [
+                  jsx('span', { className: 'hs-m-title', children: 'Compaction Pulse' }),
+                  jsxs('div', {
+                    className: 'hs-pills',
+                    children: [
+                      ['ratio', 'Ratio ×'],
+                      ['size', 'Size'],
+                      ['msgs', 'Msgs']
+                    ].map(([id, label]) =>
+                      jsx(
+                        'button',
+                        {
+                          type: 'button',
+                          className: `hs-pill${pulseMetric === id ? ' active' : ''}`,
+                          'aria-pressed': pulseMetric === id,
+                          onClick: () => setPulseMetric(id),
+                          children: label
+                        },
+                        id
+                      )
+                    )
+                  })
+                ]
+              }),
+              jsxs('svg', {
+                className: 'hs-m-svg',
+                viewBox: `0 0 ${chartW} ${chartH}`,
+                role: 'img',
+                'aria-label': 'Compaction pulse dual-layer chart',
+                children: [
+                  // Horizontal grid lines + Y-axis labels
+                  ...[0, 0.5, 1].map((frac, idx) => {
+                    const y = padT + plotH - frac * plotH
+                    return jsxs(
+                      'g',
+                      {
+                        children: [
+                          jsx('line', {
+                            x1: padL,
+                            y1: y,
+                            x2: chartW - padR,
+                            y2: y,
+                            stroke: 'currentColor',
+                            strokeOpacity: frac === 0 ? 0.22 : 0.1,
+                            strokeWidth: 1
+                          }),
+                          jsx('text', {
+                            x: padL - 4,
+                            y: y + 3,
+                            textAnchor: 'end',
+                            fill: 'currentColor',
+                            fillOpacity: 0.55,
+                            fontSize: 9,
+                            fontFamily: 'ui-monospace, Menlo, Consolas, monospace',
+                            children: formatAxisVal(maxVal * frac)
+                          })
+                        ]
+                      },
+                      `g-${idx}`
+                    )
+                  }),
+                  // Background muted raw-token bars
+                  ...points.map(({ pt, cx, rawY, rawH }) =>
+                    jsx(
+                      'rect',
+                      {
+                        x: cx - barW / 2,
+                        y: rawY,
+                        width: barW,
+                        height: Math.max(2, rawH),
+                        rx: 2,
+                        fill: 'var(--hs-accent)',
+                        fillOpacity: 0.2
+                      },
+                      `bar-${pt.node_id}`
+                    )
+                  ),
+                  // Foreground metric polyline
+                  points.length > 1
+                    ? jsx('polyline', {
+                        fill: 'none',
+                        stroke: 'var(--hs-accent)',
+                        strokeWidth: 1.8,
+                        strokeLinecap: 'round',
+                        strokeLinejoin: 'round',
+                        points: polylinePts
+                      })
+                    : null,
+                  // Interactive data points (click -> jump to Tab 2 card)
+                  ...points.map(({ pt, i, cx, cy }) => {
+                    const isHover = hoveredIdx === i
+                    return jsxs(
+                      'g',
+                      {
+                        style: { cursor: 'pointer' },
+                        onMouseEnter: () => setHoveredIdx(i),
+                        onMouseLeave: () => setHoveredIdx(null),
+                        onClick: () => onJumpToNote?.(pt.node_id),
+                        children: [
+                          jsx('circle', {
+                            cx,
+                            cy,
+                            r: isHover ? 4.5 : 3,
+                            fill: isHover ? 'var(--hs-ink)' : 'var(--hs-accent)',
+                            stroke: 'var(--hs-bg)',
+                            strokeWidth: 1.2
+                          }),
+                          jsx('circle', {
+                            cx,
+                            cy,
+                            r: 10,
+                            fill: 'transparent',
+                            children: jsx('title', {
+                              children: `#${pt.index} · ${formatCompactTokens(pt.raw_tokens)} → ${formatCompactTokens(pt.summary_tokens)} (${Number(pt.ratio || 0).toFixed(1)}×) · Click to view in Session Notes`
+                            })
+                          })
+                        ]
+                      },
+                      `pt-${pt.node_id}`
+                    )
+                  }),
+                  // X-axis time labels
+                  firstTimeLabel
+                    ? jsx('text', {
+                        x: padL,
+                        y: chartH - 4,
+                        textAnchor: 'start',
+                        fill: 'currentColor',
+                        fillOpacity: 0.55,
+                        fontSize: 9,
+                        fontFamily: 'ui-monospace, Menlo, Consolas, monospace',
+                        children: firstTimeLabel
+                      })
+                    : null,
+                  midTimeLabel
+                    ? jsx('text', {
+                        x: padL + plotW / 2,
+                        y: chartH - 4,
+                        textAnchor: 'middle',
+                        fill: 'currentColor',
+                        fillOpacity: 0.55,
+                        fontSize: 9,
+                        fontFamily: 'ui-monospace, Menlo, Consolas, monospace',
+                        children: midTimeLabel
+                      })
+                    : null,
+                  lastTimeLabel
+                    ? jsx('text', {
+                        x: chartW - padR,
+                        y: chartH - 4,
+                        textAnchor: 'end',
+                        fill: 'currentColor',
+                        fillOpacity: 0.55,
+                        fontSize: 9,
+                        fontFamily: 'ui-monospace, Menlo, Consolas, monospace',
+                        children: lastTimeLabel
+                      })
+                    : null
+                ]
+              }),
+              hoveredPoint
+                ? jsxs('div', {
+                    className: 'hs-m-tooltip',
+                    children: [
+                      jsx('span', {
+                        className: 'hs-m-mono',
+                        style: { color: 'var(--hs-ink)' },
+                        children: `#${hoveredPoint.index} · ${formatTimeRange(hoveredPoint.start_iso, hoveredPoint.end_iso) || '—'} · ${formatCompactTokens(hoveredPoint.raw_tokens)} → ${formatCompactTokens(hoveredPoint.summary_tokens)} (${Number(hoveredPoint.ratio || 0).toFixed(1)}×) · ${hoveredPoint.msg_count} msgs`
+                      }),
+                      jsx('span', { className: 'hs-meta', children: hoveredPoint.headline })
+                    ]
+                  })
+                : jsx('span', {
+                    className: 'hs-meta',
+                    children: 'Hover a point for stats · Click any point to jump to Session Notes'
+                  })
+            ]
+          })
+        : null,
+
+      // Module 3: Burn Velocity Heatmap Strip
+      lcm && series.length > 0
+        ? jsxs('div', {
+            className: 'hs-m-card',
+            children: [
+              jsxs('div', {
+                className: 'hs-row-between',
+                children: [
+                  jsx('span', { className: 'hs-m-title', children: 'Burn Velocity (tok/min)' }),
+                  jsx('span', {
+                    className: 'hs-meta hs-m-mono',
+                    children: lcm.peak_burn
+                      ? `peak ${formatCompactTokens(lcm.peak_burn.tok_per_min)}/m${formatShortTime(lcm.peak_burn.start_iso) ? ` @ ${formatShortTime(lcm.peak_burn.start_iso)}` : ''}`
+                      : 'no timing data'
+                  })
+                ]
+              }),
+              timedSeries.length > 0
+                ? jsxs('div', {
+                    style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+                    children: [
+                      jsxs('svg', {
+                        className: 'hs-m-svg',
+                        viewBox: `0 0 ${stripW} ${stripH}`,
+                        role: 'img',
+                        'aria-label': 'Burn velocity heatmap across session timeline',
+                        children: [
+                          jsx('rect', {
+                            x: 0,
+                            y: 0,
+                            width: stripW,
+                            height: stripH,
+                            rx: 4,
+                            fill: 'color-mix(in srgb, var(--hs-ink) 8%, transparent)'
+                          }),
+                          ...stripSegments.map(({ pt, x, w }) =>
+                            jsx(
+                              'rect',
+                              {
+                                x: x * scaleX,
+                                y: 0,
+                                width: Math.max(2, w * scaleX - 1),
+                                height: stripH,
+                                rx: 2,
+                                fill: burnVelocityColor(pt.tok_per_min, maxBurn),
+                                style: { cursor: 'pointer' },
+                                onClick: () => onJumpToNote?.(pt.node_id),
+                                children: jsx('title', {
+                                  children: `#${pt.index} · ${formatCompactTokens(pt.tok_per_min)} tok/min (${Number(pt.duration_min || 1).toFixed(1)}m) · ${pt.headline}`
+                                })
+                              },
+                              `bv-${pt.node_id}`
+                            )
+                          )
+                        ]
+                      }),
+                      jsxs('div', {
+                        className: 'hs-row-between',
+                        children: [
+                          jsx('span', { className: 'hs-meta hs-m-mono', children: firstTimeLabel }),
+                          jsx('span', { className: 'hs-meta hs-m-mono', children: midTimeLabel }),
+                          jsx('span', { className: 'hs-meta hs-m-mono', children: lastTimeLabel })
+                        ]
+                      })
+                    ]
+                  })
+                : jsx('span', {
+                    className: 'hs-meta',
+                    children: 'Waiting for non-sentinel turn timestamps to compute burn velocity.'
+                  })
+            ]
+          })
+        : null,
+
+      // Module 4: DAG Frontier Health
+      lcm
+        ? jsxs('div', {
+            className: 'hs-m-card',
+            children: [
+              jsxs('div', {
+                className: 'hs-row-between',
+                children: [
+                  jsx('span', { className: 'hs-m-title', children: 'DAG Frontier Health' }),
+                  lcm.d0_rollup_warning
+                    ? jsx('span', {
+                        className: 'hs-m-warn-pill',
+                        children: `⚠ ${lcm.frontier_depth_counts?.d0 || depthCounts.d0} D0 · 0 rollups`
+                      })
+                    : jsx('span', {
+                        className: 'hs-meta hs-m-mono',
+                        children: `${depthCounts.d0} D0 · ${depthCounts.d1} D1${depthCounts.d2_plus ? ` · ${depthCounts.d2_plus} D2+` : ''}`
+                      })
+                ]
+              }),
+              ...[
+                ['D2+', depthCounts.d2_plus || 0, 'var(--hs-ok)'],
+                ['D1', depthCounts.d1 || 0, 'var(--hs-accent)'],
+                ['D0', depthCounts.d0 || 0, lcm.d0_rollup_warning ? 'var(--hs-warn)' : 'var(--hs-accent)']
+              ].map(([label, cnt, color]) =>
+                jsxs(
+                  'div',
+                  {
+                    className: 'hs-m-depth-row',
+                    children: [
+                      jsx('span', { className: 'hs-meta hs-m-mono', children: label }),
+                      jsx('div', {
+                        className: 'hs-m-depth-track',
+                        children: jsx('div', {
+                          className: 'hs-m-depth-fill',
+                          style: {
+                            width: cnt > 0 ? `${Math.max(4, (cnt / maxDepthCount) * 100)}%` : '0%',
+                            background: color
+                          }
+                        })
+                      }),
+                      jsx('span', {
+                        className: 'hs-meta hs-m-mono',
+                        style: { textAlign: 'right' },
+                        children: String(cnt)
+                      })
+                    ]
+                  },
+                  label
+                )
+              ),
+              jsx('div', {
+                className: 'hs-meta hs-m-mono',
+                children: `Frontier load: ${formatCompactTokens(lcm.frontier_summary_tokens)} tok · Avg leaf: ${formatCompactTokens(lcm.avg_leaf_tokens)} tok`
+              })
+            ]
+          })
+        : null,
+
+      // Module 5: Pinboard & KV-Cache Cockpit (Always available — works standalone without LCM-X!)
+      jsxs('div', {
+        className: 'hs-m-card',
+        children: [
+          jsxs('div', {
+            className: 'hs-row-between',
+            children: [
+              jsx('span', { className: 'hs-m-title', children: 'Pinboard & KV-Cache' }),
+              jsx('select', {
+                className: 'hs-select',
+                'aria-label': 'Pinboard sync mode',
+                value: sync?.sync_mode || 'header_plus_tail_delta',
+                disabled: savingMode,
+                onChange: handleSyncModeChange,
+                children: SYNC_MODES.map(m =>
+                  jsx('option', { value: m.id, children: m.label }, m.id)
+                )
+              })
+            ]
+          }),
+          jsxs('div', {
+            style: { display: 'flex', flexDirection: 'column', gap: '4px' },
+            children: [
+              jsxs('div', {
+                className: 'hs-row-between',
+                children: [
+                  jsx('span', {
+                    className: 'hs-meta hs-m-mono',
+                    children: `Budget: ${pbEst} / ${pbMax} tok (${pbPct}% · ${pb?.active_count || 0} active)`
+                  }),
+                  pb?.checked_count
+                    ? jsx('span', { className: 'hs-meta', children: `${pb.checked_count} checked` })
+                    : null
+                ]
+              }),
+              jsxs('div', {
+                className: 'hs-m-seg-bar',
+                role: 'img',
+                'aria-label': `Pinboard budget breakdown: ${userTok} user, ${agentTok} agent, ${autoTok} auto tokens`,
+                children: [
+                  userW > 0 ? jsx('div', { className: 'hs-m-seg-user', style: { width: `${userW}%` } }) : null,
+                  agentW > 0 ? jsx('div', { className: 'hs-m-seg-agent', style: { width: `${agentW}%` } }) : null,
+                  autoW > 0 ? jsx('div', { className: 'hs-m-seg-auto', style: { width: `${autoW}%` } }) : null
+                ]
+              }),
+              jsxs('div', {
+                className: 'hs-row',
+                children: [
+                  jsx('span', { className: 'hs-badge src-user', children: `You ${bySource.user?.count || 0}` }),
+                  jsx('span', { className: 'hs-badge src-agent', children: `Agent ${bySource.agent?.count || 0}` }),
+                  jsx('span', { className: 'hs-badge src-auto', children: `Auto ${bySource.auto?.count || 0}` }),
+                  ...activeCategories.map(([cat, info]) =>
+                    jsx('span', { className: 'hs-meta', children: `${formatCategoryLabel(cat)} ${info.count}` }, cat)
+                  )
+                ]
+              })
+            ]
+          }),
+          jsxs('div', {
+            className: 'hs-m-kv-grid',
+            children: [
+              jsxs('svg', {
+                width: 96,
+                height: 54,
+                viewBox: '0 0 96 54',
+                role: 'img',
+                'aria-label': `Cache-clean turns: ${cacheCleanPct != null ? `${cacheCleanPct}%` : 'no turns recorded yet'}`,
+                style: { flexShrink: 0 },
+                children: [
+                  jsx('path', {
+                    d: 'M 10 48 A 38 38 0 0 1 86 48',
+                    fill: 'none',
+                    stroke: 'color-mix(in srgb, var(--hs-ink) 14%, transparent)',
+                    strokeWidth: 7,
+                    strokeLinecap: 'round'
+                  }),
+                  cacheCleanPct != null
+                    ? jsx('path', {
+                        d: 'M 10 48 A 38 38 0 0 1 86 48',
+                        fill: 'none',
+                        stroke: Number(cacheCleanPct) >= 75 ? 'var(--hs-ok)' : 'var(--hs-warn)',
+                        strokeWidth: 7,
+                        strokeLinecap: 'round',
+                        strokeDasharray: `${arcFillLen.toFixed(1)} ${arcLen.toFixed(1)}`
+                      })
+                    : null,
+                  jsx('text', {
+                    x: 48,
+                    y: 42,
+                    textAnchor: 'middle',
+                    fill: 'var(--hs-ink)',
+                    fontSize: 13,
+                    fontWeight: 700,
+                    fontFamily: 'ui-monospace, Menlo, Consolas, monospace',
+                    children: cacheCleanPct != null ? `${Math.round(Number(cacheCleanPct))}%` : '—'
+                  }),
+                  jsx('text', {
+                    x: 48,
+                    y: 52,
+                    textAnchor: 'middle',
+                    fill: 'var(--hs-muted)',
+                    fontSize: 8.5,
+                    children: 'cache-clean'
+                  })
+                ]
+              }),
+              jsxs('div', {
+                style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 },
+                children: [
+                  jsx('span', {
+                    className: 'hs-meta hs-m-mono',
+                    children: `Turns tracked: ${sync?.turn_count || 0} (${sync?.cache_clean_turns || 0} clean)`
+                  }),
+                  jsx('span', {
+                    className: 'hs-meta hs-m-mono',
+                    children: `Avg inject: ${Number(sync?.avg_injected_tokens_per_turn || 0).toFixed(1)} tok/turn`
+                  }),
+                  jsx('span', {
+                    className: 'hs-meta hs-m-mono',
+                    style: { color: 'var(--hs-ok)' },
+                    children: `Saved vs. full rewrite: ~${formatCompactTokens(sync?.est_tokens_saved || 0)} tok`
+                  })
+                ]
+              })
+            ]
+          })
+        ]
+      }),
+
+      // Collapsible Compaction Ledger + Export Actions
+      jsxs('div', {
+        className: 'hs-m-card',
+        children: [
+          jsxs('div', {
+            className: 'hs-row-between',
+            children: [
+              series.length > 0
+                ? jsx('button', {
+                    type: 'button',
+                    className: 'hs-checked-toggle',
+                    'aria-expanded': showLedger,
+                    onClick: () => setShowLedger(prev => !prev),
+                    children: `${showLedger ? '▾' : '▸'} Compaction Ledger (${series.length})`
+                  })
+                : jsx('span', { className: 'hs-m-title', children: 'Export Telemetry' }),
+              jsxs('div', {
+                className: 'hs-actions',
+                children: [
+                  copyFeedback ? jsx('span', { className: 'hs-meta', children: copyFeedback }) : null,
+                  jsx('button', {
+                    type: 'button',
+                    className: 'hs-icon-btn',
+                    onClick: () => void handleCopy('md'),
+                    title: 'Copy telemetry & ledger as Markdown',
+                    children: 'Copy MD'
+                  }),
+                  jsx('button', {
+                    type: 'button',
+                    className: 'hs-icon-btn',
+                    onClick: () => void handleCopy('json'),
+                    title: 'Copy raw telemetry JSON',
+                    children: 'Copy JSON'
+                  })
+                ]
+              })
+            ]
+          }),
+          showLedger && series.length > 0
+            ? jsx('div', {
+                className: 'hs-m-ledger-wrap',
+                children: jsxs('table', {
+                  className: 'hs-m-ledger',
+                  children: [
+                    jsx('thead', {
+                      children: jsxs('tr', {
+                        children: [
+                          jsx('th', { children: '#' }),
+                          jsx('th', { children: 'Time' }),
+                          jsx('th', { children: 'Raw → Sum' }),
+                          jsx('th', { children: 'Ratio' }),
+                          jsx('th', { children: 'tok/m' }),
+                          jsx('th', { children: 'Msgs' })
+                        ]
+                      })
+                    }),
+                    jsx('tbody', {
+                      children: series.map(pt => {
+                        const rPct = Math.min(100, Math.round((Number(pt.ratio || 0) / maxLedgerRatio) * 100))
+                        const vPct =
+                          pt.tok_per_min != null
+                            ? Math.min(100, Math.round((Number(pt.tok_per_min) / maxBurn) * 100))
+                            : 0
+                        return jsxs(
+                          'tr',
+                          {
+                            className: 'clickable',
+                            title: `Jump to Session Notes: ${pt.headline}`,
+                            onClick: () => onJumpToNote?.(pt.node_id),
+                            children: [
+                              jsx('td', { children: String(pt.index) }),
+                              jsx('td', { children: formatShortTime(pt.end_iso || pt.start_iso) || '—' }),
+                              jsx('td', {
+                                children: `${formatCompactTokens(pt.raw_tokens)}→${formatCompactTokens(pt.summary_tokens)}`
+                              }),
+                              jsx('td', {
+                                style: {
+                                  background: `linear-gradient(90deg, color-mix(in srgb, var(--hs-accent) 22%, transparent) ${rPct}%, transparent ${rPct}%)`
+                                },
+                                children: pt.ratio ? `${Number(pt.ratio).toFixed(1)}×` : '—'
+                              }),
+                              jsx('td', {
+                                style:
+                                  vPct > 0
+                                    ? {
+                                        background: `linear-gradient(90deg, color-mix(in srgb, var(--hs-warn) 22%, transparent) ${vPct}%, transparent ${vPct}%)`
+                                      }
+                                    : undefined,
+                                children: pt.tok_per_min != null ? formatCompactTokens(pt.tok_per_min) : '—'
+                              }),
+                              jsx('td', { children: String(pt.msg_count || 0) })
+                            ]
+                          },
+                          `row-${pt.node_id}`
+                        )
+                      })
+                    })
+                  ]
+                })
+              })
+            : null
+        ]
+      })
+    ]
+  })
+}
+
+/* ---------- Root Three-Tab Side Pane ---------- */
 
 export function ScribePane() {
   const storedSid = useValue(host.state.focusedStoredSessionId)
@@ -2253,19 +3351,27 @@ export function ScribePane() {
   const [hasUnreadNotes, setHasUnreadNotes] = useState(false)
   const [pinboardData, setPinboardData] = useState(null)
   const [notesData, setNotesData] = useState(null)
+  const [telemetryData, setTelemetryData] = useState(null)
   const [spLoading, setSpLoading] = useState(false)
   const [notesLoading, setNotesLoading] = useState(false)
+  const [telemetryLoading, setTelemetryLoading] = useState(false)
   const [spError, setSpError] = useState('')
   const [notesError, setNotesError] = useState('')
+  const [telemetryError, setTelemetryError] = useState('')
   const [drawer, setDrawer] = useState(null)
+  const [jumpTarget, setJumpTarget] = useState({ nodeId: null, seq: 0 })
 
   const activeSessionRef = useRef(sessionId)
   activeSessionRef.current = sessionId
+  const activeTabRef = useRef(activeTab)
+  activeTabRef.current = activeTab
   const pinboardReqIdRef = useRef(0)
   const notesReqIdRef = useRef(0)
+  const telemetryReqIdRef = useRef(0)
   const drawerReqIdRef = useRef(0)
   const pinboardTabRef = useRef(null)
   const notesTabRef = useRef(null)
+  const metricsTabRef = useRef(null)
 
   const api = useMemo(() => {
     try {
@@ -2323,10 +3429,37 @@ export function ScribePane() {
     }
   }, [sessionId, api])
 
+  const loadTelemetry = useCallback(async () => {
+    const reqId = ++telemetryReqIdRef.current
+    const targetSid = sessionId
+    if (!targetSid || !api) {
+      setTelemetryData(null)
+      setTelemetryLoading(false)
+      return
+    }
+    setTelemetryLoading(true)
+    try {
+      const res = await api.getTelemetry(targetSid)
+      if (reqId !== telemetryReqIdRef.current || activeSessionRef.current !== targetSid) return
+      setTelemetryData(res)
+      setTelemetryError('')
+    } catch (err) {
+      if (reqId !== telemetryReqIdRef.current || activeSessionRef.current !== targetSid) return
+      setTelemetryError(unwrapApiError(err))
+    } finally {
+      if (reqId === telemetryReqIdRef.current && activeSessionRef.current === targetSid) {
+        setTelemetryLoading(false)
+      }
+    }
+  }, [sessionId, api])
+
   const refreshAll = useCallback(() => {
     void loadPinboard()
     void loadNotes()
-  }, [loadPinboard, loadNotes])
+    if (activeTabRef.current === 'metrics') {
+      void loadTelemetry()
+    }
+  }, [loadPinboard, loadNotes, loadTelemetry])
 
   const closeDrawer = useCallback(() => {
     drawerReqIdRef.current += 1
@@ -2335,25 +3468,37 @@ export function ScribePane() {
 
   useEffect(() => {
     drawerReqIdRef.current += 1
+    telemetryReqIdRef.current += 1
     setDrawer(null)
     setHasUnreadNotes(false)
     setPinboardData(null)
     setNotesData(null)
+    setTelemetryData(null)
     setSpError('')
     setNotesError('')
+    setTelemetryError('')
     refreshAll()
   }, [sessionId, refreshAll])
+
+  // Lazy-load Tab 3 telemetry only when Metrics tab is active.
+  useEffect(() => {
+    if (activeTab === 'metrics' && sessionId) {
+      void loadTelemetry()
+    }
+  }, [activeTab, sessionId, loadTelemetry])
 
   useScribeEvents((eventType, payload) => {
     const evSid = payload?.session_id
     if (evSid && sessionId && evSid !== sessionId) return
     if (eventType === EVENT_PINBOARD || eventType === EVENT_CONFIG) {
       void loadPinboard()
+      if (activeTabRef.current === 'metrics') void loadTelemetry()
     } else if (eventType === EVENT_NOTES) {
       if (activeTab !== 'notes') {
         setHasUnreadNotes(true)
       }
       void loadNotes()
+      if (activeTabRef.current === 'metrics') void loadTelemetry()
     } else if (eventType === 'poll') {
       refreshAll()
     }
@@ -2500,9 +3645,16 @@ export function ScribePane() {
     }
   }
 
+  const handleJumpToNote = useCallback((nodeId) => {
+    if (nodeId == null) return
+    setActiveTab('notes')
+    setHasUnreadNotes(false)
+    setJumpTarget(prev => ({ nodeId: Number(nodeId), seq: prev.seq + 1 }))
+  }, [])
+
   const handleTabKeyDown = (ev) => {
-    const order = ['pinboard', 'notes']
-    const refs = { pinboard: pinboardTabRef, notes: notesTabRef }
+    const order = ['pinboard', 'notes', 'metrics']
+    const refs = { pinboard: pinboardTabRef, notes: notesTabRef, metrics: metricsTabRef }
     const idx = order.indexOf(activeTab)
     let nextTab = null
     if (ev.key === 'ArrowRight') nextTab = order[(idx + 1) % order.length]
@@ -2518,8 +3670,18 @@ export function ScribePane() {
 
   const pinCount = Number(pinboardData?.active_count || 0)
   const noteCount = Array.isArray(notesData?.notes) ? notesData.notes.length : 0
-  const activeTabId = activeTab === 'pinboard' ? 'hs-tab-pinboard' : 'hs-tab-notes'
-  const activePanelId = activeTab === 'pinboard' ? 'hs-panel-pinboard' : 'hs-panel-notes'
+  const activeTabId =
+    activeTab === 'pinboard'
+      ? 'hs-tab-pinboard'
+      : activeTab === 'notes'
+        ? 'hs-tab-notes'
+        : 'hs-tab-metrics'
+  const activePanelId =
+    activeTab === 'pinboard'
+      ? 'hs-panel-pinboard'
+      : activeTab === 'notes'
+        ? 'hs-panel-notes'
+        : 'hs-panel-metrics'
 
   return jsxs('div', {
     className: 'hs-root',
@@ -2585,6 +3747,18 @@ export function ScribePane() {
                       })
                     : null
                 ]
+              }),
+              jsx('button', {
+                ref: metricsTabRef,
+                id: 'hs-tab-metrics',
+                type: 'button',
+                role: 'tab',
+                'aria-selected': activeTab === 'metrics',
+                'aria-controls': 'hs-panel-metrics',
+                tabIndex: activeTab === 'metrics' ? 0 : -1,
+                className: `hs-tab${activeTab === 'metrics' ? ' active' : ''}`,
+                onClick: () => setActiveTab('metrics'),
+                children: 'Metrics'
               })
             ]
           }),
@@ -2593,8 +3767,8 @@ export function ScribePane() {
             className: 'hs-icon-btn',
             onClick: refreshAll,
             disabled: !sessionId,
-            title: 'Refresh Pinboard and Session Notes',
-            'aria-label': 'Refresh Pinboard and Session Notes',
+            title: 'Refresh Pinboard, Session Notes, and Metrics',
+            'aria-label': 'Refresh Pinboard, Session Notes, and Metrics',
             children: '↻'
           })
         ]
@@ -2609,7 +3783,7 @@ export function ScribePane() {
               className: 'hs-body',
               children: jsx('div', {
                 className: 'hs-empty',
-                children: 'Open a chat session to use Scribe Pinboard and Session Notes.'
+                children: 'Open a chat session to use Scribe Pinboard, Session Notes, and Metrics.'
               })
             })
           : activeTab === 'pinboard'
@@ -2622,13 +3796,24 @@ export function ScribePane() {
                 onReload: loadPinboard,
                 onOpenPinSource: openPinSource
               })
-            : jsx(SessionNotesTab, {
-                data: notesData,
-                loading: notesLoading,
-                error: notesError,
-                onPromote: handlePromoteNote,
-                onOpenNodeTurns: openNodeTurns
-              })
+            : activeTab === 'notes'
+              ? jsx(SessionNotesTab, {
+                  data: notesData,
+                  loading: notesLoading,
+                  error: notesError,
+                  onPromote: handlePromoteNote,
+                  onOpenNodeTurns: openNodeTurns,
+                  focusNodeId: jumpTarget.nodeId,
+                  focusNodeSeq: jumpTarget.seq
+                })
+              : jsx(MetricsTab, {
+                  data: telemetryData,
+                  loading: telemetryLoading,
+                  error: telemetryError,
+                  api,
+                  onReload: loadTelemetry,
+                  onJumpToNote: handleJumpToNote
+                })
       }),
       jsx(VerbatimTurnDrawer, {
         drawer,
@@ -2692,7 +3877,7 @@ export default {
     ctx.register({
       id: 'pane',
       area: 'panes',
-      title: 'Scribe',
+      title: '📌 Scribe',
       data: { placement: 'right', width: '380px' },
       render: () => jsx(ScribePane, {})
     })
